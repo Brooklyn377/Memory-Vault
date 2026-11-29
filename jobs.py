@@ -145,6 +145,25 @@ def pending_change(server_id, path):
     return None
 
 
+def committed(server_id, path):
+    """The fingerprints (gitrepos.content_sha) this file had in each of the Assistant's changes to it that you approved and
+    that were committed; None stands for an approved delete. The sandbox uses them to tell its own pushed change from
+    someone else's."""
+    out = set()
+    for j in all_jobs():
+        r = j.get("result") or {}
+        if (j.get("status") == "committed" and j.get("kind") in GIT_CHANGES and r.get("server_id") == server_id
+                and r.get("path") == path):
+            if r.get("delete"):
+                out.add(None)
+            else:
+                try:
+                    out.add(gitrepos.content_sha(DIR / f"{j['id']}.draft"))
+                except OSError:
+                    pass
+    return out
+
+
 def propose_file(e, inner, text, why="", chat="", executable=None):
     """One file from the Assistant's sandbox, as it should be in the repository of the Git server e: its whole new text,
     or None to delete it. No model call and no Reviewer. The change waits as an Ask card with its diff and is committed

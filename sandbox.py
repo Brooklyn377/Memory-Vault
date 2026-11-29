@@ -557,7 +557,7 @@ def _sync(e):
                 p.unlink(missing_ok=True)
             else:
                 _copy(root / rel, p)
-        elif w != r:   # changed here and in the repository: left alone, and status says so
+        elif w != r and not _ours(e, rel, r):   # changed here and by someone else in the repository: left alone, and status says so
             continue
         if r is None:
             base.pop(rel, None)
@@ -570,8 +570,16 @@ def _sync(e):
 def _changes(e, root):
     """[(path, new|changed|deleted, whether the repository also changed it since)] for every file that differs."""
     repo, base, mine = _repo(root), _manifest(e).get("files") or {}, _tree(_work(e))
-    return [(rel, "new" if rel not in repo else "deleted" if rel not in mine else "changed", base.get(rel) != repo.get(rel))
+    return [(rel, "new" if rel not in repo else "deleted" if rel not in mine else "changed",
+             base.get(rel) != repo.get(rel) and not _ours(e, rel, repo.get(rel)))
             for rel in sorted(set(repo) | set(mine)) if repo.get(rel) != mine.get(rel)]
+
+
+def _ours(e, rel, r):
+    """Whether the repository's version of the file (r, its fingerprint, None if gone) is one the Assistant itself proposed
+    and you approved: then it is not someone else's change, and the working copy simply goes on from there."""
+    import jobs
+    return r in jobs.committed(e["id"], rel)
 
 
 # ---------- paths the Assistant types ----------
