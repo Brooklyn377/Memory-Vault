@@ -576,7 +576,7 @@ def _read_reply(text, finals=("answer",), whole=False, passed="shown to the pers
     -> (kind, value): ("tool", call), ("answer", text or object), or ("problem", what to tell the model)."""
     def final(o):
         return "tool" in o or any(k in o for k in finals)
-    s = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    s = agent.unwrap(text)   # a code fence or <tool_call> tags around the whole reply are taken off
     dec, objs, spans, i = json.JSONDecoder(), [], [], 0
     while True:   # every JSON value that starts at an object or a list, and where each sits
         m = re.search(r"[{\[]", s[i:])

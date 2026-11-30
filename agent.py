@@ -56,6 +56,25 @@ def ask(system, user, budget=None):
     return parse_json(text)
 
 
+def unwrap(text):
+    """A model's reply with its <think> blocks taken out and the wrappers models like to put around their JSON taken off:
+    one Markdown code fence around the whole reply (```json ... ```), and <tool_call> at its start and </tool_call> at
+    its end, also only one of the two (chat templates often eat one), in any nesting. Nothing else is touched: text
+    beside the JSON stays, to be checked and sent back."""
+    s = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL).strip()
+    while True:
+        was = s
+        m = re.fullmatch(r"```[A-Za-z]*[ \t]*\n?(.*?)\s*```", s, flags=re.DOTALL)
+        if m and "```" not in m.group(1):
+            s = m.group(1).strip()
+        if s.startswith("<tool_call>"):
+            s = s[len("<tool_call>"):].strip()
+        if s.endswith("</tool_call>"):
+            s = s[:-len("</tool_call>")].strip()
+        if s == was:
+            return s
+
+
 def parse_json(text):
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     start = text.find("{")

@@ -411,11 +411,8 @@ def _release(kind):
 
 
 def unfence(text):
-    """The reply with its <think> blocks taken out and, when the whole of it is one Markdown code fence (```json ... ```,
-    which small models like to add around their JSON), the fence taken off. Anything else is left as it is, to be checked."""
-    s = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL).strip()
-    m = re.fullmatch(r"```[A-Za-z]*[ \t]*\n?(.*?)\s*```", s, flags=re.DOTALL)
-    return m.group(1).strip() if m and "```" not in m.group(1) else s
+    """The reply without <think> blocks and without a code fence or <tool_call> tags around it (agent.unwrap)."""
+    return agent.unwrap(text)
 
 
 def memory_call(system, msgs, label, fill=None):

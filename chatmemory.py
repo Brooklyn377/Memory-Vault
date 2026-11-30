@@ -161,8 +161,7 @@ def render(mem):
 
 def check(text):
     """An answer to the summary prompt -> (the six parts, "") or (None, what is wrong with it, for the model)."""
-    s = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL).strip()
-    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
+    s = agent.unwrap(text)   # a code fence or <tool_call> tags around the whole reply are taken off
     try:
         d = json.loads(s)
     except ValueError as e:
