@@ -794,6 +794,7 @@ def assistant_answer(m):
     if todo:
         content = [{"type": "text", "text": text + todo}] + content[1:] if isinstance(content, list) else content + todo
     msgs = earlier_turns(m) + [{"role": "user", "content": content}]
+    views = []   # (where in msgs, what it said) for each view that worked in this reply: older ones of a file lose their lines
     opened, used, m["work"] = [], 0, []   # work: what it does for this reply, kept with the message for the chat's summary
     last_fail = None   # (the call, why it failed) while the newest call that ran has failed: the same call again is not run
     while True:
@@ -870,6 +871,22 @@ def assistant_answer(m):
         if not say.startswith(H + "the result") and name not in helper.HELPER_TOOLS:
             agent.log(f"chat: sent the Assistant's {name} call back: " + " ".join(say[len(H):].split())[:160])
         msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": _with_results(say, m)}]
+        if name == "view" and say.startswith(H + "the result"):
+            views.append((len(msgs) - 1, say))
+            _drop_old_views(msgs, views)
+
+
+def _drop_old_views(msgs, views):
+    """Only the newest chat.views_kept views of each sandbox file keep their lines; the older ones keep only their first
+    lines (which call, and the file name and line numbers). The Helper's results and the to-do steps after them stay."""
+    keep, seen = max(1, __import__("tuning").get("chat.views_kept")), {}
+    for at, say in reversed(views):
+        head, _, body = say.partition("\n")
+        label, _, _ = body.partition(", lines ")
+        seen[label] = seen.get(label, 0) + 1
+        c = msgs[at]["content"]
+        if seen[label] > keep and isinstance(c, str) and c.startswith(say):
+            msgs[at]["content"] = head + "\n" + body.partition("\n")[0] + c[len(say):]
 
 
 def _with_results(say, m):
