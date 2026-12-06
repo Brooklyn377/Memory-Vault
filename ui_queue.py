@@ -38,9 +38,8 @@ def view(path):
     body = (f'<div class="card"><h3>{html.escape(target.name)}</h3>'
             f'<div class="mut">{html.escape(rel)} · {len(text):,} characters</div></div>')
     if rel.startswith("files/derived/"):
-        name = rel.split("/")[2]
-        odir = VAULT / "raw" / "files" / name
-        vers = sorted(odir.glob("*")) if odir.is_dir() else []
+        odir = VAULT / "raw" / "files" / rel.split("/")[2]   # files/derived/<folder>/<name>: its originals are in raw/files/<folder>
+        vers = sorted((p for p in odir.glob("*/*") if p.is_file()), key=lambda p: p.parent.name) if odir.is_dir() else []
         if vers:
             orig = vers[-1].read_text(encoding="utf-8", errors="replace")
             diff = list(difflib.unified_diff(orig.splitlines(), text.splitlines(), "original", "changed", lineterm="", n=3))

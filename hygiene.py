@@ -144,7 +144,8 @@ def apply_blocklist():
         pat = re.compile(r"\[\[(?:entities|timelines)/(" + "|".join(re.escape(f) for f in files)
                          + r")(?:\|([^\]]*))?\]\]")
         for p in VAULT.rglob("*.md"):
-            if p.relative_to(VAULT).parts[0] in ("raw", ".git"):
+            parts = p.relative_to(VAULT).parts
+            if parts[0] in ("raw", ".git") or parts[:2] == ("files", "derived") or not p.is_file():   # saved files are not notes
                 continue
             t = p.read_text(encoding="utf-8")
             new = pat.sub(lambda m: m.group(2) or m.group(1).replace("-", " "), t)

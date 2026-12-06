@@ -46,11 +46,12 @@ def file_link(rel, label="View file"):
 
 
 def file_links(name):
+    import filestore
     out = []
-    if (VAULT / "files" / "derived" / name / name).exists():
-        out.append(file_link(f"files/derived/{name}/{name}", "View changed file and what changed"))
-    odir = VAULT / "raw" / "files" / name
-    vers = sorted(odir.glob("*")) if odir.is_dir() else []
+    der = filestore.der_dir(name)
+    if der and (der / name).exists():
+        out.append(file_link(f"files/derived/{der.name}/{name}", "View changed file and what changed"))
+    vers = filestore.versions(name)
     if vers:
         out.append(file_link(vers[-1].relative_to(VAULT).as_posix(), "View original"))
     if (VAULT / "files" / f"{name}.md").exists():
@@ -283,22 +284,23 @@ def from_questions():
 
 
 def from_files():
+    import filestore
     out = []
     for cj in (VAULT / "files" / "derived").glob("*/changes.json"):
         try:
             st = json.loads(cj.read_text())
         except (OSError, ValueError):
             continue
-        name = cj.parent.name
+        name = filestore.name_of(cj.parent.name) or cj.parent.name
         for c in st.get("applied", []):
             out.append(ev(ts(c.get("at")), "reviewer", "file", f'Changed {name}: {str(c.get("what", ""))[:120]}',
                           f'Confidence: {c.get("confidence")}\nQuote: "{c.get("quote", "")}"', file_links(name)))
         for c in st.get("skipped", []):
             out.append(ev(ts(c.get("at")), "you", "file", f"Skipped changes to {name}: {c.get('what', '')}"))
-    for p in (VAULT / "raw" / "files").glob("*/*"):
+    for p in (VAULT / "raw" / "files").glob("*/*/*"):
         try:
-            out.append(ev(p.stat().st_mtime, "system", "file", f"Saved original of {p.parent.name}", p.name,
-                          [file_link(p.relative_to(VAULT).as_posix(), "View original"), note_link(f"files/{p.parent.name}.md", "Open the file note")]))
+            out.append(ev(p.stat().st_mtime, "system", "file", f"Saved original of {p.name}", p.parent.name,
+                          [file_link(p.relative_to(VAULT).as_posix(), "View original"), note_link(f"files/{p.name}.md", "Open the file note")]))
         except OSError:
             pass
     return out

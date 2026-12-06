@@ -35,7 +35,7 @@ def main():
         pat = re.compile(r"\[\[entities/" + re.escape(ea["file"]) + r"(\|[^\]]*)?\]\]")
         for p in VAULT.rglob("*.md"):
             rel = p.relative_to(VAULT).parts
-            if rel[0] in ("raw", ".git"):
+            if rel[0] in ("raw", ".git") or rel[:2] == ("files", "derived") or not p.is_file():   # saved files are not notes
                 continue
             text = p.read_text(encoding="utf-8")
             new = pat.sub(lambda m: f"[[entities/{ec['file']}{m.group(1) or ''}]]", text)

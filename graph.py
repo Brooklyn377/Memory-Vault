@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 SKIP_DIRS = {".git", ".obsidian", "node_modules"}
+FILE_ROOTS = ("raw/files/", "files/derived/")   # saved files and their changed copies: always files, never notes, .md too
 LINK_RE = re.compile(r"\[\[([^\]\|#]+?)(?:#[^\]\|]*)?(?:\|[^\]]*)?\]\]")
 FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 INLINE_RE = re.compile(r"`[^`\n]*`")
@@ -41,9 +42,11 @@ class Vault:
         fm_raw = {}
         for p in sorted(self.root.rglob("*.md")):
             rel = p.relative_to(self.root)
-            if any(part in SKIP_DIRS for part in rel.parts):
+            if any(part in SKIP_DIRS for part in rel.parts) or not p.is_file():   # a folder can end in .md too
                 continue
             rel = rel.as_posix()
+            if rel.startswith(FILE_ROOTS):
+                continue
             raw = p.read_text(encoding="utf-8", errors="replace")
             m = FM_RE.match(raw)
             meta = {}
@@ -66,8 +69,9 @@ class Vault:
                 if rel not in self.by_name[n]:
                     self.by_name[n].append(rel)
         for p in self.root.rglob("*"):   # every file that is not a note: saved originals, derived copies, anything else
-            if p.is_file() and p.suffix.lower() not in (".md", ".tmp", ".part"):
-                rel = p.relative_to(self.root)
+            rel = p.relative_to(self.root)
+            ext = p.suffix.lower()
+            if p.is_file() and ext not in (".tmp", ".part") and (ext != ".md" or rel.as_posix().startswith(FILE_ROOTS)):
                 if not any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts[:-1]):
                     self.files.add(rel.as_posix())
         for rel in self.body:

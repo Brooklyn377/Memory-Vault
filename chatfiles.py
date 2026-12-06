@@ -1,6 +1,7 @@
 """Files and images attached to a chat message.
   state/chat_uploads/<id>/<name>        where an upload waits, and where it stays with its message (shown in the chat)
-  raw/files/<name>/<message id>.<ext>   the original, kept in the vault like the files saved from chats (not for images)
+  raw/files/<folder>/<message id>/<name> the original, kept in the vault like the files saved from chats (not for images;
+                                        <folder> is the name with dots made dashes, see filestore.py)
 The Assistant gets a text file's whole text in the message; an image only when its server
 can look at images (the server says so: /props, modalities, vision)."""
 import base64
@@ -14,9 +15,9 @@ import urllib.request
 from pathlib import Path
 
 import agent
+import filestore
 
 UP = agent.STATE / "chat_uploads"
-ORIG = agent.VAULT / "raw" / "files"
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 _VISION = {"t": 0.0, "v": False}
 _SWEPT = [0.0]
@@ -75,8 +76,7 @@ def attach(ids, message_id):
             raise ValueError("an attached file is no longer there; attach it again")
         i["vault"] = ""
         if not i["image"]:
-            ext = Path(i["name"]).suffix
-            dest = ORIG / i["name"] / (message_id + (ext + ".txt" if ext.lower() == ".md" else ext))   # a .md would be read as a vault note
+            dest = filestore.orig_dir(i["name"], make=True) / message_id / i["name"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(UP / uid / i["name"], dest)
             dest.chmod(0o444)

@@ -19,7 +19,6 @@ from scrub import scrub
 
 VAULT = agent.VAULT
 CONV = VAULT / "raw" / "conversations"
-ORIG = VAULT / "raw" / "files"
 UPDATED = VAULT / "files" / "updated"
 SEEN = agent.STATE / "file_mentions.json"
 # a file name: letters, digits, dots, dashes and underscores, ending in a short extension
@@ -120,7 +119,8 @@ def check(v, commit):
 
 def write_updated(name, e, path, commit, v, why, chat_stem):
     h, who, when, subject, diff = commit
-    originals = sorted((ORIG / name).glob("*")) if (ORIG / name).is_dir() else []
+    import filestore
+    originals = filestore.versions(name)
     text = contents_at(e, h, path)
     ext = Path(name).suffix.lstrip(".")
     day = when[:10]
@@ -131,7 +131,7 @@ def write_updated(name, e, path, commit, v, why, chat_stem):
             f"- Change reference: commit {h[:10]} in {e['name']} ({path}): {commit_url(e, h)}\n"
             f"- Committed by {who} on {day}: {subject}\n")
     if originals:
-        body += f"- Saved original: [[raw/files/{name}/{originals[-1].name}]]\n"
+        body += f"- Saved original: [[{originals[-1].relative_to(VAULT).as_posix()}]]\n"
     body += f"- The Sweeper's quote from the chat: \"{v.get('quote', '')[:300]}\"\n- The Reviewer: {why}\n"
     fence = "````"
     body += f"\n## The file as of this commit\n{fence}{ext}\n{text.rstrip(chr(10))}\n{fence}\n\n## The change (git diff)\n{fence}diff\n{diff}\n{fence}\n"

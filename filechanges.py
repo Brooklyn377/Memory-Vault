@@ -1,5 +1,5 @@
 """The Sweeper reads later chats about a file and proposes what changed; the Reviewer checks each proposed edit before it is applied.
-The original is never touched. Changes go to files/derived/<name>/<name>, with a log in changes.json.
+The original is never touched. Changes go to files/derived/<folder>/<name>, with a log in changes.json (see filestore.py).
   filechanges.py NAME [NAME...]    check those files
   filechanges.py --all             check every saved file
   filechanges.py --reset NAME      throw away the derived copy and its log"""
@@ -74,9 +74,9 @@ def decide(name, text):
     if not p.exists():
         return
     if text == "skip":
-        vers = sorted((ORIG / name).glob("*"))
-        cj = DER / name / "changes.json"
-        st = json.loads(cj.read_text()) if cj.exists() else {"base": vers[-1].name, "applied": [], "unapplied": [], "checked": []}
+        vers = filestore.versions(name)
+        cj = filestore.der_dir(name) / "changes.json"
+        st = json.loads(cj.read_text()) if cj.exists() else {"base": vers[-1].parent.name, "applied": [], "unapplied": [], "checked": []}
         stems = json.loads(p.read_text()).get("stems", [])
         st["checked"] += stems
         st.setdefault("skipped", []).append({"at": datetime.now().isoformat(timespec="seconds"),
@@ -110,21 +110,22 @@ def verify(name, blob, cands):
 
 
 def process(name):
-    vers = sorted((ORIG / name).glob("*")) if (ORIG / name).is_dir() else []
+    vers = filestore.versions(name)
     if not vers:
         return "no saved original"
     if (QUEUE / f"{name}.json").exists():
         return "parked, waiting for your answer"
     base = vers[-1]
-    cdir = DER / name
+    cdir = filestore.der_dir(name)
     cj = cdir / "changes.json"
     st = json.loads(cj.read_text()) if cj.exists() else {}
-    if st.get("base") != base.name:
-        st = {"base": base.name, "applied": [], "unapplied": [], "checked": []}
+    if st.get("base") != base.parent.name:
+        st = {"base": base.parent.name, "applied": [], "unapplied": [], "checked": []}
         (cdir / name).unlink(missing_ok=True)
     path = cdir / name
     cur = path.read_text(encoding="utf-8") if path.exists() else base.read_text(encoding="utf-8", errors="replace")
-    ex, stems = excerpts(name, f"{base.name[:4]}-{base.name[4:6]}-{base.name[6:8]}", set(st["checked"]))
+    v = base.parent.name
+    ex, stems = excerpts(name, f"{v[:4]}-{v[4:6]}-{v[6:8]}", set(st["checked"]))
     if not stems:
         return "nothing new to read"
     blob = "\n".join(ex)
@@ -178,14 +179,16 @@ def process(name):
 
 def main(args):
     if args[:1] == ["--reset"]:
-        shutil.rmtree(DER / args[1], ignore_errors=True)
+        d = filestore.der_dir(args[1])
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
         filestore.write_note(args[1])
         return print("reset", args[1])
     if not agent.model_ready():
         sys.exit("the Sweeper is down")
     if not reviewer.ready():
         sys.exit("the Reviewer is down")
-    names = sorted(p.name for p in ORIG.iterdir()) if args[:1] == ["--all"] else args
+    names = filestore.names() if args[:1] == ["--all"] else args
     for n in names:
         print(n + ":", process(n))
 
@@ -213,7 +216,7 @@ def rescan():
 
 def _sig():
     chats = list((VAULT / "raw" / "conversations").glob("*.md"))
-    orig = list(ORIG.glob("*/*"))
+    orig = list(ORIG.glob("*/*/*"))
     newest = max([p.stat().st_mtime for p in chats + orig] or [0])
     try:
         import applier
@@ -237,7 +240,7 @@ def watch():
         if sig == seen or not agent.model_ready() or not reviewer.ready():
             time.sleep(60)
             continue
-        for n in sorted(p.name for p in ORIG.iterdir()) if ORIG.is_dir() else []:
+        for n in filestore.names():
             while not _idle():
                 time.sleep(30)
             try:

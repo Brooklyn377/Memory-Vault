@@ -19,6 +19,8 @@ _cache = {"t": 0.0, "v": None}
 
 
 def vault():
+    import filestore
+    filestore.ensure_layout()   # saved files still in the old folders are moved first (once)
     if _cache["v"] is None or time.time() - _cache["t"] > 15:
         _cache["v"], _cache["t"] = Vault(agent.VAULT), time.time()
     return _cache["v"]
@@ -29,19 +31,20 @@ def is_file(v, rel):
 
 
 def file_chat(v, rel):
-    """The chat a saved original came from: its version name ends with the first 8 characters of the chat's id."""
+    """The chat a saved original came from: its version folder's name ends with the first 8 characters of the chat's id."""
     if not rel.startswith("raw/files/"):
         return None
     if not hasattr(v, "_chat_by_id"):
         v._chat_by_id = {r[:-3][-8:]: r for r in sorted(v.body) if r.startswith("raw/conversations/")}
-    return v._chat_by_id.get(Path(rel).stem.rsplit("-", 1)[-1])
+    parts = rel.split("/")   # raw/files/<folder>/<version>/<name>
+    return v._chat_by_id.get(parts[3].rsplit("-", 1)[-1]) if len(parts) > 4 else None
 
 
 def file_title(rel):
-    parts = rel.split("/")   # raw/files/<name>/<stamp>-<chat>.<ext>
-    stamp = Path(rel).name[:8]
+    parts = rel.split("/")   # raw/files/<folder>/<version>/<name>; <version> starts with the date
+    stamp = parts[3][:8] if len(parts) > 4 else ""
     day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if stamp.isdigit() else ""
-    return f"{parts[2]} ({day})" if rel.startswith("raw/files/") and len(parts) > 3 and day else rel
+    return f"{parts[-1]} ({day})" if rel.startswith("raw/files/") and day else rel
 
 
 def ntype(v, rel):
@@ -154,7 +157,7 @@ def register(app, authed):
             text = (agent.VAULT / rel).read_text(encoding="utf-8", errors="replace")
             chat = file_chat(v, rel)
             raw = rel.startswith("raw/files/")
-            meta = {"type": ntype(v, rel), "filename": rel.split("/")[2] if raw else Path(rel).name,
+            meta = {"type": ntype(v, rel), "filename": Path(rel).name,
                     "size": f"{len(text):,} characters"}
             if raw:
                 meta.update({"saved": file_title(rel).split("(")[-1].rstrip(")"), "read-only": "yes"})
@@ -181,8 +184,9 @@ def register(app, authed):
             raise HTTPException(status_code=404, detail="no such note or file")
         target.unlink()
         folder = target.parent
-        if path.startswith("raw/files/") and folder != root / "raw" / "files" and not any(folder.iterdir()):
-            folder.rmdir()   # the last saved version of a file: its empty folder goes too
+        while path.startswith("raw/files/") and folder != root / "raw" / "files" and not any(folder.iterdir()):
+            folder.rmdir()   # the version's folder, and the file's folder when this was its last version
+            folder = folder.parent
         agent.log(f"deleted {path} from the List page")
         _cache["v"] = None
         return {"ok": True}
