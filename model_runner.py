@@ -25,8 +25,8 @@ Setup writes model_runner.json next to this file and prints a token once, for th
 
 Safety: every request needs the token. Only model files inside the models folder can be used, numbers must be numbers,
 and a flag is passed only if that llama-server's own --help lists it, with a plain value. Commands are run as lists,
-never through a shell, and only the configured program or container engine with fixed subcommands. A change that does
-not come up is rolled back to the previous settings, and the reply carries llama-server's last lines.
+never through a shell, and only the configured program or container engine with fixed subcommands. A change is kept
+even if llama-server does not come up (nothing is put back); the reply then carries llama-server's last lines.
 
 Updates: the agent asks for one with a commit and the sha256 it expects; the runner downloads model_runner.py from GitHub
 at that commit (from REPO, or "repo" in model_runner.json, never from the request), installs it only if the sha256
@@ -55,7 +55,6 @@ LOG = HERE / "model_runner-llama.log"
 NAME = re.compile(r"[\w.\-]+\.gguf")
 VALUE = re.compile(r"[\w.\-:/]{1,200}")
 CNAME = re.compile(r"[\w][\w.\-]{0,127}")
-WAIT = 900   # seconds a restart may take before it is rolled back
 # Options the card manages, with every spelling llama-server accepts: they are taken out of an adopted command
 # before the card's values are added, so no option is given twice.
 SAME = {"--model": ["-m"], "--ctx-size": ["-c"], "--threads": ["-t"], "--parallel": ["-np"],
@@ -64,7 +63,7 @@ SAME = {"--model": ["-m"], "--ctx-size": ["-c"], "--threads": ["-t"], "--paralle
         "--model-draft": ["-md"], "--draft-max": ["--draft", "--draft-n"], "--draft-min": ["--draft-n-min"]}
 MANAGED = ("--model", "--ctx-size", "--threads", "--parallel")
 
-state = {"proc": None, "lock": threading.Lock(), "help": None, "dl": {}, "stop": set()}
+state = {"proc": None, "lock": threading.Lock(), "help": None, "dl": {}, "stop": set(), "applying": False}
 HF = ("huggingface.co", "hf.co")
 REPO = "Brooklyn377/Memory-Vault"   # where /update downloads this file from; "repo" in model_runner.json overrides it
 SELF = Path(__file__).resolve()
@@ -421,15 +420,15 @@ def _tail(c, n=12):
 
 
 def _wait_ready(c):
-    end = time.time() + WAIT
+    """Wait, with no time limit (old hardware can take long to load a big model), until llama-server is ready (True) or
+    stops (False)."""
     time.sleep(2)
-    while time.time() < end:
+    while True:
         if not running(c):
             return False
         if health(c) == "ready":
             return True
         time.sleep(2)
-    return False
 
 
 # ---------- the prompt cache in RAM: two thirds of the machine's memory limit ----------
@@ -548,35 +547,35 @@ def _launch_bg(c, s):
 
 
 def apply(s):
-    """Restart llama-server with these settings; roll back to the previous ones if it does not come up."""
+    """Restart llama-server with these settings and keep them, whatever happens: nothing is ever put back. It waits with no
+    time limit until llama-server is ready or stops. One that stops while loading is left stopped (the watchdog does not
+    start it again) until the next Apply all or a start from its card, and the answer says what it said. Settings that
+    cannot be used at all are refused before anything is stopped (build raises)."""
     c = load()
-    args = build(c, s)
+    build(c, s)
     with state["lock"]:
-        old = c.get("settings")
         _stop(c)
+        c["settings"], c["stopped"] = s, False
+        save(c)
+        state["applying"] = True   # the watchdog leaves it alone while it loads
         try:
-            ok = _launch(c, s, wait=True)
+            _launch(c, s)
         except RuntimeError as e:
-            ok, early = False, str(e)
-        else:
-            early = ""
-        if ok:
-            c["settings"], c["stopped"] = s, False
+            state["applying"] = False
+            c["stopped"] = True
             save(c)
-            return {"ok": True}
-        why = _tail(c) + ([early] if early else [])
-        _stop(c)
-        if old:
-            try:
-                _launch(c, old, wait=True)
-            except (ValueError, RuntimeError) as e:   # the old ones cannot run either (their model file was deleted): say so
-                c["settings"], c["stopped"] = s, True   # what you asked for, so a start does not go back to a file that is gone
-                save(c)
-                return {"ok": False, "kept": False, "log": why,
-                        "error": f"llama-server did not come up with these settings, and the previous ones could not be put back "
-                                 f"either: {e}. Nothing is running; pick a model under Model on that server and press Apply all"}
-        return {"ok": False, "kept": True, "error": "llama-server did not come up with these settings; the previous ones were put back",
-                "log": why}
+            return {"ok": False, "error": f"llama-server stopped while loading {s.get('model_file')}", "log": _tail(c) + [str(e)]}
+    try:   # outside the lock, so it can be stopped from its card while it loads
+        ok = _wait_ready(c)
+    finally:
+        state["applying"] = False
+    if ok or load().get("stopped") or load().get("settings") != s:   # ready; or stopped from its card, or applied again meanwhile
+        return {"ok": True}
+    with state["lock"]:
+        c = load()
+        c["stopped"] = True
+        save(c)
+    return {"ok": False, "error": f"llama-server stopped while loading {s.get('model_file')}", "log": _tail(c)}
 
 
 def _note(text):
@@ -596,12 +595,12 @@ def watchdog(interval=15):
         time.sleep(wait)
         try:
             c = load()
-            if not c.get("settings") or c.get("stopped") or state["lock"].locked() or running(c):
+            if not c.get("settings") or c.get("stopped") or state["lock"].locked() or state["applying"] or running(c):
                 if time.time() - started > 600:
                     wait = interval
                 continue
             with state["lock"]:
-                if running(load()) or load().get("stopped"):
+                if running(load()) or load().get("stopped") or state["applying"]:
                     continue
                 quick = time.time() - started < 120
                 _stop(c)   # an exited container still holds its name

@@ -86,8 +86,9 @@ def _runner_info(m):
 
 
 def _apply_ext(m, vals, before):
-    """Have the model runner restart that machine's llama-server with these settings. On failure the settings here go
-    back, and an Ask card says what llama-server said."""
+    """Have the model runner restart that machine's llama-server with these settings. Nothing is put back: the runner keeps
+    them and waits, with no time limit, until llama-server is ready or stops. If it stops while loading, the card says
+    what llama-server said."""
     import thinklog
     now = datetime.now().isoformat(timespec="seconds")
     try:
@@ -96,11 +97,10 @@ def _apply_ext(m, vals, before):
         r = remote.runner(m, "POST", "/apply", {"model_file": vals["model_file"], "context": vals["context"],
                                                  "threads": None,   # its own default: threads are not set for an external server
                                                  "parallel": vals["parallel"],
-                                                 "flags": serverflags.runner_flags(vals, sup)}, timeout=2000)   # a big model can take long to load
+                                                 "flags": serverflags.runner_flags(vals, sup)}, timeout=None)   # old hardware can take long to load
         if not r.get("ok"):
-            e = ValueError(r.get("error", "the runner could not apply it") + ". llama-server said: "
-                           + " | ".join(l[-200:] for l in (r.get("log") or [])[-3:]))
-            e.lost = r.get("kept") is False   # the previous settings could not be put back: nothing runs there
+            e = ValueError(r.get("error", "the runner could not apply it"))
+            e.said = " | ".join(l[-200:] for l in (r.get("log") or [])[-3:] if str(l).strip())
             raise e
         applier._atomic(applier.LAST, json.dumps({"model": m, "at": now, "before": {k: before.get(k) for k in applier.KEYS},
                                                   "after": {k: vals.get(k) for k in applier.KEYS}}))
@@ -109,30 +109,11 @@ def _apply_ext(m, vals, before):
         import power
         power._flag(m, "off").unlink(missing_ok=True)   # the server is running now: it is no longer "stopped by you"
     except Exception as e:
-        lost = getattr(e, "lost", False)
-        why = str(e).split(". llama-server said: ")
-        reason = (why[1] if len(why) > 1 and why[1].strip() else why[0])[-300:]
-        if not lost:   # that machine runs its previous settings again: so do these, and the card shows its model again
-            s = settings.load()
-            s[m].update({k: before[k] for k in ("model_file", "context", "threads", "parallel", "flags") if k in before})
-            try:
-                back = (remote.runner(m, "GET", "/status", timeout=15).get("settings") or {}).get("model_file")
-            except ValueError:
-                back = None
-            if back and isinstance(s[m].get("remote"), dict):
-                s[m]["remote"]["model"] = back
-            settings.save(s)
-            applier.set_failed(m, f"The last Apply all did not take: {reason}. The previous settings are running again.")
-        else:
-            applier.set_failed(m, f"The last Apply all did not take: {reason}. The previous settings could not be put back "
-                                  "either, so nothing is running. Pick a model under Model on that server and press Apply all.")
+        said = getattr(e, "said", "")
+        applier.set_failed(m, f"The last Apply all did not take: {str(e)[:300]}. Your new settings are kept."
+                              + (f" llama-server said: {said}" if said else ""))
         applier._atomic(applier.LAST, json.dumps({"model": m, "at": now, "error": str(e)[:200]}))
-        import questions
-        questions.ask(f"The {NICE[m]}'s external server did not start with the new settings (context {vals['context']:,}, "
-                      f"{vals['model_file']}), and its previous settings could not be put back either, so nothing is running there."
-                      if lost else f"The {NICE[m]}'s external server did not take the new settings (context {vals['context']:,}, "
-                      f"{vals['model_file']}), so its previous settings were kept.", why=str(e)[-450:],
-                      kind="serverfail", options=[{"label": "OK", "value": "ok"}], payload={"model": m, "at": now})
+        agent.log(f"settings: {NICE[m]} on its external server did not take the new settings: {str(e)[:200]}")
 
 
 def _num(f, key, label, m):
@@ -146,8 +127,8 @@ def _num(f, key, label, m):
 def _plan(d):
     """Check every change on the page. Returns (the server restarts needed, warnings, values to save directly). Nothing
     is refused for being unsafe: a value outside its usual range or below what can work, a context larger than the
-    memory estimate, or a model file that is not there is a warning, applied if you say so. A server that does not
-    come up ready is rolled back by applier.apply_now; without a model file the values are saved with no restart.
+    memory estimate, or a model file that is not there is a warning, applied if you say so. Nothing is put back
+    when a server is slow or fails to come up (the card says why); without a model file the values are saved with no restart.
     Only text that cannot be read as the setting (not a number, an odd address) raises.
     For a model on an external server with a model runner, every server setting is applied on that machine through
     the runner (ext_jobs). Without a runner, only its context is saved, for the token checks.
@@ -175,7 +156,7 @@ def _plan(d):
                     "flags": serverflags.check(f.get("flags") or {}, mfile, cur.get("flags"), warn,
                                                sup=st.get("flags") or [], models=names)}
             if (vals["threads"] < 1 and vals["threads"] != cur["threads"]) or (vals["parallel"] < 1 and vals["parallel"] != cur["parallel"]):
-                warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; that server will not start (it is rolled back).")
+                warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; that server will not start.")
             if vals["context"] < HARD_MIN_CTX and vals["context"] != cur["context"]:
                 warn.append(f"{NICE[m]}: context {vals['context']:,} is below {HARD_MIN_CTX:,}; almost no call will fit.")
             problem = gguf_info.split_problem(mfile, names)
@@ -206,7 +187,7 @@ def _plan(d):
                 raise ValueError(f"{NICE[m]}: {problem}")
         if vals and any(cure.get(k, {} if k == "flags" else None) != v for k, v in vals.items()):
             if (vals["threads"] < 1 and vals["threads"] != cur["threads"]) or (vals["parallel"] < 1 and vals["parallel"] != cur["parallel"]):
-                warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; the server will not start (it is rolled back).")
+                warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; the server will not start.")
             if vals["threads"] > _threads_max() and vals["threads"] != cur["threads"]:
                 warn.append(f"{NICE[m]}: {vals['threads']} threads is more than the {_threads_max()} this container has, which usually makes it slower.")
             if vals["parallel"] > MAX_SLOTS and vals["parallel"] != cur["parallel"]:
@@ -477,7 +458,7 @@ function mk(m,s,models,maxT){
   hw[0].style.display=r?"none":"";   // Model file lists this container's models: only for a local model
   hw[1].style.display=r?"none":"";   // CPU threads: this container's; an external server (often a GPU) picks its own
   e.extnote.style.display=r?"":"none";
-  e.extnote.textContent=mg?"Managed through the runner on that machine: Apply all restarts its llama-server with the model, context, slots and flags below, and puts the old ones back if it does not come up.":"On an external server without a runner, set Context to the context it runs with, so the token checks here are right. Its model, threads and hardware are set on that machine; add a runner to that server on the Servers card to set them from here."}
+  e.extnote.textContent=mg?"Managed through the runner on that machine: Apply all restarts its llama-server with the model, context, slots and flags below. They are kept even if it does not come up; the card then says what llama-server said.":"On an external server without a runner, set Context to the context it runs with, so the token checks here are right. Its model, threads and hardware are set on that machine; add a runner to that server on the Servers card to set them from here."}
  e.sync=sync;e.where.onchange=function(){e.askNames();sync();dirty=true};e.useRunner(s.runner);e.askNames();sync();e.st=h("div",{class:"mut"});e.msg=h("div",{class:"mut"});
  e.cancel=h("button",{style:"display:none",onclick:async()=>{await post("/api/server/cancel",{model:m});stat()}},"Cancel queued change");
  (window.COLS=window.COLS||{})["s_"+m]=()=>({model:m,file:e.file.value,context:e.ctx.value,threads:e.thr.value,parallel:e.par.value,device:e.where.value==="gpu"?"gpu":"cpu",remote:{enabled:e.ext(),server:e.sid(),model:e.rn.value},flags:(function(){const o={};for(const k in e.fx){const x=e.fx[k];o[k]=x.type==="checkbox"?(x.checked?true:""):x.value}return o})()});

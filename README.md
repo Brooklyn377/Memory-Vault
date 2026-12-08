@@ -526,8 +526,8 @@ all restarts it with the other's settings; Apply all warns about this.
 
 What the runner does and does not do: every request to it needs the token. It uses only model files in its models
 folder, passes a flag only if that llama-server's own `--help` lists it, and runs only the configured program or
-container engine, never through a shell. If llama-server does not come up with new settings, it puts the previous
-ones back. Hold to stop / Hold to start on the card stops and starts that llama-server. Stopping the runner stops a
+container engine, never through a shell. New settings are kept even if llama-server does not come up with them (it waits as long as
+loading takes); the card then shows what llama-server said. Hold to stop / Hold to start on the card stops and starts that llama-server. Stopping the runner stops a
 llama-server program it started; a container keeps running. Its log, `model_runner-llama.log` next to the script,
 never contains the API key.
 

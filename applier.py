@@ -126,16 +126,6 @@ def _pid(model):
     return r.stdout.strip()
 
 
-def _wait_ready(model, old_pid, limit=600):
-    """Wait for a new server process that answers /health with ready."""
-    end = time.time() + limit
-    while time.time() < end:
-        time.sleep(2)
-        if _pid(model) not in ("", "0", old_pid) and health(model) == "ready":
-            return
-    raise TimeoutError("server did not come back ready")
-
-
 FAILED = agent.STATE / "apply_failed.json"   # {model: what the card says} for the last Apply all that did not take
 
 
@@ -159,6 +149,9 @@ def set_failed(model, text):
 
 
 def apply_now(model, vals):
+    """Save these settings and restart the model's server with them if it is running. Nothing is waited for and nothing is
+    ever put back: loading may take long on old hardware. A server that stops while loading is caught by the turn manager
+    (turns.py), which keeps the settings and shows on the card what llama-server said."""
     import turns
     turns.clear_start_failed(model)   # Apply all: a server that stopped while loading is tried again
     new = settings.load()
@@ -169,31 +162,10 @@ def apply_now(model, vals):
         settings.save(new)
         write_env(model, new[model])
         if _active(model):
-            old = _pid(model)
             subprocess.run(["systemctl", "restart", "--no-block", UNIT[model]], check=True, timeout=30)
-            _wait_ready(model, old)
     except Exception as e:
-        new[model] = before
-        try:
-            settings.save(new)
-            write_env(model, before)
-            if _active(model):
-                subprocess.run(["systemctl", "restart", "--no-block", UNIT[model]], timeout=30)
-        except Exception:
-            pass
         _atomic(LAST, json.dumps({"model": model, "at": now, "error": f"{type(e).__name__}: {str(e)[:100]}"}))
-        set_failed(model, f"The last Apply all did not take: {type(e).__name__}: {str(e)[:150]}. The previous settings are running again.")
-        try:   # say so where you will see it, not only on the Settings page
-            import questions
-            nice = {"qwen": "Sweeper", "gpt": "Reviewer", "cur": "Curator", "pa": "Assistant", "hp": "Helper"}.get(model, model)
-            questions.ask(f"The {nice} server did not start with context {vals.get('context', '?'):,} "
-                          f"({vals.get('model_file', '')}), so its previous settings were put back.",
-                          why=f"{type(e).__name__}: {str(e)[:150]}. Most often the model and context do not fit in memory. "
-                              "Lower the context or slots, or try again; the journal of the server unit has the details.",
-                          kind="serverfail", options=[{"label": "OK", "value": "ok"}],
-                          payload={"model": model, "at": now, "values": {k: vals.get(k) for k in KEYS}})
-        except Exception:
-            pass
+        set_failed(model, f"The last Apply all did not take: {type(e).__name__}: {str(e)[:150]}. Your new settings are kept.")
         raise
     _atomic(LAST, json.dumps({"model": model, "at": now, "before": {k: before[k] for k in KEYS},
                               "after": {k: new[model][k] for k in KEYS}}))
