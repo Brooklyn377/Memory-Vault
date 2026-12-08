@@ -194,6 +194,31 @@ def _strip(args, flags):
     return out
 
 
+SPLIT_NAME = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
+
+def split_problem(name, names):
+    """(The same check as gguf_info.split_problem in the agent.) For a model in several files (name-00001-of-00003.gguf): why it cannot be loaded as chosen, or "" if it can. Only part 1
+    can be chosen (llama-server loads the rest itself), and every part must be in the models folder (names)."""
+    m = SPLIT_NAME.fullmatch(str(name or ""))
+    if not m:
+        return ""
+    base, k, n = m.group(1), int(m.group(2)), m.group(3)
+    first = f"{base}-00001-of-{n}.gguf"
+    if k != 1:
+        return f"{name} is part {k} of a model in {int(n)} parts: pick part 1 ({first}); llama-server loads the rest itself."
+    gone = [(i, f"{base}-{i:05d}-of-{n}.gguf") for i in range(2, int(n) + 1)]
+    gone = [(i, g) for i, g in gone if g not in set(names)]
+    if not gone:
+        return ""
+    if len(gone) == 1:
+        what = f"part {gone[0][0]} ({gone[0][1]}) is"
+    else:
+        what = f"parts {', '.join(str(i) for i, _ in gone)} ({', '.join(g for _, g in gone)}) are"
+    it = "it" if len(gone) == 1 else "them"
+    return (f"{name} is part 1 of {int(n)}, but {what} not in the models folder. Download {it}, or wait until the download "
+            "is done.")
+
+
 def build(c, s):
     """Settings from the agent -> the llama-server arguments. Raises ValueError for anything not allowed."""
     root = Path(c["models"])
@@ -201,6 +226,9 @@ def build(c, s):
     model = str(s.get("model_file") or "")
     if not NAME.fullmatch(model) or not (root / model).is_file():
         raise ValueError(f"{model or 'no model'} is not a model file in {root}")
+    problem = split_problem(model, [p.name for p in root.glob("*.gguf")])
+    if problem:
+        raise ValueError(problem)
     inside = (lambda f: str(PurePosixPath(k["models_in"]) / f)) if k else (lambda f: str(root / f))
     args = ["--model", inside(model)]
     for key, flag in (("context", "--ctx-size"), ("threads", "--threads"), ("parallel", "--parallel")):

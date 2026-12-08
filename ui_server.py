@@ -178,6 +178,9 @@ def _plan(d):
                 warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; that server will not start (it is rolled back).")
             if vals["context"] < HARD_MIN_CTX and vals["context"] != cur["context"]:
                 warn.append(f"{NICE[m]}: context {vals['context']:,} is below {HARD_MIN_CTX:,}; almost no call will fit.")
+            problem = gguf_info.split_problem(mfile, names)
+            if problem:
+                raise ValueError(f"{NICE[m]}: {problem}")
             if vals["model_file"] not in names:
                 warn.append(f"{NICE[m]}: \"{mfile or '(none)'}\" is not a model file on that machine; choose one under Model on "
                             "that server. Until then its settings are saved here "
@@ -198,6 +201,9 @@ def _plan(d):
                     "threads": _num(f, "threads", "Threads", m), "parallel": _num(f, "parallel", "Parallel slots", m),
                     "flags": serverflags.check(f.get("flags") or {}, str(f.get("file", "")), cur.get("flags"), warn),
                     "device": serverflags.device(dict(cur, device=f["device"])) if f.get("device") in ("cpu", "gpu") else cure["device"]}
+            problem = gguf_info.split_problem(vals["model_file"], [p.name for p in gguf_info.MODELS.glob("*.gguf")])
+            if problem:
+                raise ValueError(f"{NICE[m]}: {problem}")
         if vals and any(cure.get(k, {} if k == "flags" else None) != v for k, v in vals.items()):
             if (vals["threads"] < 1 and vals["threads"] != cur["threads"]) or (vals["parallel"] < 1 and vals["parallel"] != cur["parallel"]):
                 warn.append(f"{NICE[m]}: threads and slots below 1 cannot work; the server will not start (it is rolled back).")
@@ -381,6 +387,11 @@ HTML = r"""
 (function(){
 const NM={qwen:"Sweeper server (port 8080)",gpt:"Reviewer server (port 8081)",cur:"Curator server (port 8082)",pa:"Assistant server (port 8083)",hp:"Helper server (external only)"};
 const IDS=Object.keys(NM);
+// A model in several files (name-00001-of-00002.gguf) is listed once, as part 1 with its number of parts: llama-server
+// loads the rest itself. A later part shows only if it is the one chosen now (Apply all then says to pick part 1).
+const SPLIT=/-(\d{5})-of-(\d{5})\.gguf$/i;
+function later(n){const p=SPLIT.exec(n);return !!p&&+p[1]>1}
+function label(n){const p=SPLIT.exec(n);return p&&+p[1]===1?n+" ("+(+p[2])+" parts)":n}
 const E={};
 let T=null,FS=[],SL=[],HAS_GPU=false;   // SL: the servers on the Servers card
 // After the Servers card changed: every card's Where it runs list, keeping each card's choice.
@@ -397,7 +408,7 @@ function ask3(text){return new Promise(res=>{
  document.body.append(ov)})}
 function mk(m,s,models,maxT){
  const e=E[m]={};
- e.file=h("select",{},...(s.file?[]:[h("option",{value:""},"No model chosen")]),...models.map(n=>h("option",{value:n},n)));e.file.value=s.file;
+ e.file=h("select",{},...(s.file?[]:[h("option",{value:""},"No model chosen")]),...models.filter(n=>!later(n)||n===s.file).map(n=>h("option",{value:n},label(n))));e.file.value=s.file;
  e.ctx=num(s.context);e.thr=num(s.threads);e.par=num(s.parallel);
  e.fx={};
  const frows=[];let vrow=null;
@@ -430,11 +441,12 @@ function mk(m,s,models,maxT){
  e.rsel=h("select",{style:"display:none"});
  e.rsel.onchange=function(){e.rn.value=e.rsel.value;dirty=true};
  e.setNames=function(names){names=Array.from(new Set(names||[]));
+  names=names.filter(function(n){return !later(n)||n===e.rn.value});
   e.rnl.replaceChildren(...names.map(function(n){return h("option",{value:n})}));
   if(!names.length){e.rsel.style.display="none";e.rn.style.display="";return}
   if(!e.rn.value&&names.length===1){e.rn.value=names[0];dirty=true;e.rm.textContent+=" Model filled in from the server; press Apply all to save it."}
   const cur=e.rn.value,base=cur.replace(/\\/g,"/").split("/").pop(),hit=names.find(function(n){return n===cur||n.replace(/\\/g,"/").split("/").pop()===base});
-  e.rsel.replaceChildren(...(cur&&!hit?[h("option",{value:cur},cur+" (not on that machine)")]:[]),...(cur?[]:[h("option",{value:""},"Choose a model")]),...names.map(function(n){return h("option",{value:n},n)}));
+  e.rsel.replaceChildren(...(cur&&!hit?[h("option",{value:cur},cur+" (not on that machine)")]:[]),...(cur?[]:[h("option",{value:""},"Choose a model")]),...names.map(function(n){return h("option",{value:n},label(n))}));
   e.rsel.value=hit||cur||"";e.rsel.style.display="";e.rn.style.display="none"};
  e.names=function(names){if(e.rst&&(e.rst.models||[]).length)return;e.setNames(names)};
  e.rm=h("div",{class:"mut"});
@@ -478,7 +490,7 @@ window.refreshModelFiles=function(models){
  models=models.filter(function(n){return !/mmproj/i.test(n)});   // a vision file is not a model
  for(const m of IDS){const e=E[m];if(!e)continue;
   const fill=function(sel,first){const v=sel.value;
-   sel.replaceChildren(...first,...models.map(function(n){return h("option",{value:n},n)}));
+   sel.replaceChildren(...first,...models.filter(function(n){return !later(n)||n===v}).map(function(n){return h("option",{value:n},label(n))}));
    if(v&&models.indexOf(v)<0)sel.append(h("option",{value:v},v+" (missing)"));sel.value=v};
   fill(e.file,e.file.value?[]:[h("option",{value:""},"No model chosen")]);
   FS.forEach(function(f){if(f.kind==="model"&&e.fx[f.key])fill(e.fx[f.key],[h("option",{value:""},"default")])})}};
