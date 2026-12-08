@@ -39,6 +39,15 @@ def consume_kill(m):
     return False
 
 
+def killed_lately(m):
+    """True if you unloaded this model with the power button in the last two minutes (the note is left for consume_kill)."""
+    f = _flag(m, "killed")
+    try:
+        return time.time() - f.stat().st_mtime < 120
+    except OSError:
+        return False
+
+
 def loaded(m):
     """True when this model's server answers now, on this machine or on an external one."""
     return applier.health(m) == "ready"
@@ -76,6 +85,8 @@ def state(m):
     if h == "loading" or (applier._active(m) and h == "down"):
         return {"enabled": en, "state": "loading", "detail": ""}
     import turns
+    if turns.start_failed(m):   # its server stopped while loading: the card's red line says why
+        return {"enabled": en, "state": "unloaded", "detail": ""}
     if en and turns.managed(m) and m in turns.wants():
         held = [turns.NICE[x] for x in turns.active()["group"] if x != m]
         return {"enabled": en, "state": "waiting", "detail": "Waiting for its turn" + (f": {', '.join(held)} {'has' if len(held) == 1 else 'have'} it now." if held else ".")}
@@ -117,9 +128,12 @@ def load(m):
         raise ValueError(NO_SERVER)
     if not settings.get(m)["model_file"]:
         raise ValueError(f"Choose the {NICE[m]}'s model file under Server and press Apply all first.")
+    import turns
+    turns.clear_start_failed(m)   # Hold to start: a server that stopped while loading is tried again
     if applier._active(m):
         return
     applier.write_env(m, settings.load()[m])
+    subprocess.run(["systemctl", "reset-failed", UNIT[m]], timeout=30)   # systemd refuses a start after several quick failures
     subprocess.run(["systemctl", "start", "--no-block", UNIT[m]], timeout=30)
     agent.log(f"settings: {NICE[m]} loaded by you")
 
@@ -164,8 +178,9 @@ def register(app, authed):
         with ThreadPoolExecutor(max_workers=len(MODELS)) as pool:   # each model's server is asked at once
             out = dict(zip(MODELS, pool.map(state, MODELS)))
         bad = applier.failed()   # the last Apply all that did not take, per model: shown in red on its card
-        for m in out:
-            out[m]["failed"] = str(bad.get(m) or "")
+        import turns
+        for m in out:   # and a local server that stopped while loading
+            out[m]["failed"] = " ".join(x for x in (str(bad.get(m) or ""), turns.start_failed_text(m) if m in turns.MODELS else "") if x)
         return out
 
     @router.post("/api/model/power")

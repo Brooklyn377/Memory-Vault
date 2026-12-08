@@ -49,6 +49,10 @@ _UP = {}     # whether each external server answered at the last look
 _ADOPTED = [False]   # the manager has had its first look since it started: servers already up then (an update, a restart) are adopted
 _SLOW, _SEEN = set(), {}   # models whose systemd answer is late, and the last answer each gave
 _IDLE = {}   # since when a model's server has had no request in progress while a call of it is said to be running
+_UNIT = {}   # the last state systemd gave for each model's server (active, failed, ...)
+FAILED_START = agent.STATE / "start_failed.json"   # {model: {"file", "said", "at"}}: local servers that stopped while loading
+TOO_OLD = re.compile(r"unknown (?:pre-tokenizer|model architecture)", re.I)
+LEVEL = re.compile(r"^\s*\d+(?:\.\d+)+ ([IWED]) (?:[a-z]{2,4} +)?")   # newer llama-server lines: time, level, part ("0.00.300 E srv  ...")
 
 
 def _dirs():
@@ -274,7 +278,8 @@ def wants(now=None):
                 out[m] = d
         except (OSError, ValueError, KeyError):
             continue
-    return {m: d for m, d in out.items() if not _off(m)}
+    failed = start_failed()
+    return {m: d for m, d in out.items() if not _off(m) and m not in failed}
 
 
 def clear_want(model):
@@ -479,7 +484,9 @@ def _running(model):
     started on top of it."""
     import applier
     try:
-        up = _systemctl("is-active", applier.UNIT[model]).stdout.strip() in ("active", "activating", "reloading")
+        state = _systemctl("is-active", applier.UNIT[model]).stdout.strip()
+        _UNIT[model] = state
+        up = state in ("active", "activating", "reloading")
     except subprocess.TimeoutExpired:   # systemd did not answer: take it as it was last time, and say so once
         if model not in _SLOW:
             agent.log(f"turns: systemd did not say within 15 seconds whether the {NICE[model]}'s server is running")
@@ -488,6 +495,28 @@ def _running(model):
     _SLOW.discard(model)
     _SEEN[model] = up
     return up
+
+
+def _unit(model):
+    import applier
+    return applier.UNIT[model]
+
+
+def _model_file(model):
+    try:
+        import settings
+        return settings.get(model).get("model_file") or "its model file"
+    except Exception:
+        return "its model file"
+
+
+def _killed(model):
+    """True if you unloaded this model with the power button in the last two minutes (its server may have ended failed)."""
+    try:
+        import power
+        return power.killed_lately(model)
+    except Exception:
+        return False
 
 
 def _stop_unit(model):
@@ -501,7 +530,84 @@ def _start_unit(model):
     s = settings.get(model)
     if s.get("model_file"):
         applier.write_env(model, s)
+        _systemctl("reset-failed", applier.UNIT[model])   # a failed state from before is not this start's; systemd's count of quick restarts starts again
         _systemctl("start", "--no-block", applier.UNIT[model])
+
+
+# ---------- a local server that stopped while loading ----------
+def start_failed(model=None):
+    """{model: {"file", "said", "at"}} for the local models whose server stopped while loading (with a model: its entry, or
+    None). Such a model asks for no turn and is not started again until you press Apply all or Hold to start."""
+    try:
+        d = json.loads(FAILED_START.read_text())
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    return d.get(model) if model else d
+
+
+def _save_failed(d):
+    tmp = FAILED_START.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, FAILED_START)
+
+
+def clear_start_failed(model):
+    """Apply all or Hold to start: the model may be started again."""
+    with _lock():
+        d = start_failed()
+        if d.pop(model, None) is not None:
+            _save_failed(d)
+
+
+def start_failed_text(model):
+    """What the model's card says about it, or ""."""
+    f = start_failed(model)
+    if not f:
+        return ""
+    said = [str(x) for x in f.get("said") or []]
+    t = (f"Could not start: llama-server stopped while loading {f.get('file') or 'its model file'}. It is not tried again until "
+         f"you press Apply all or Hold to start. llama-server said: {'; '.join(said) if said else '(its journal has no lines)'}")
+    if any(TOO_OLD.search(x) for x in said):
+        t += " This llama.cpp is too old for this model. Update llama.cpp on Settings > Updates."
+    return t
+
+
+def _said(unit):
+    """What the server wrote at its last start that says what went wrong: its error lines (newer llama-server marks them E),
+    else the lines that mention an error or a failure, else its last three lines. systemd's own lines about that start count
+    too (a model file that is missing stops it before llama-server runs)."""
+    try:
+        inv = _systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
+        out = subprocess.run(["journalctl", "-u", unit, "-n", "400", "-o", "json", "--no-pager"],
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    lines = []
+    for row in out.splitlines():
+        try:
+            e = json.loads(row)
+        except ValueError:
+            continue
+        if not inv or inv not in (e.get("_SYSTEMD_INVOCATION_ID"), e.get("INVOCATION_ID")):
+            continue
+        msg = e.get("MESSAGE")
+        if isinstance(msg, list):   # journald keeps a line that is not valid text as its bytes
+            msg = bytes(x for x in msg if isinstance(x, int) and 0 <= x < 256).decode("utf-8", "replace")
+        if isinstance(msg, str) and msg.strip():
+            lines.append(msg.strip())
+    errors = []
+    for x in lines:
+        m = LEVEL.match(x)
+        if m and m.group(1) == "E":
+            errors.append(x[m.end():].strip())
+    if not errors:
+        errors = [x for x in lines if re.search(r"error|fail", x, re.I)] or lines[-3:]
+    out = []
+    for x in errors:   # the same line twice says nothing more
+        if x not in out:
+            out.append(x)
+    return out
 
 
 def step(now=None):
@@ -526,6 +632,12 @@ def step(now=None):
             did.append("stop " + m + " (it runs on another machine)")
     # Slow questions (systemd, a server) are asked before the lock is taken, never while holding it.
     running = [m for m in MODELS if not _external(m) and _running(m)]
+    # A local server that had the turn and is now failed stopped while loading (systemd gave up restarting it): what it
+    # said is read here, before the lock. A server you unloaded yourself just now is not counted.
+    gone = {}
+    for m in active()["group"]:
+        if not _external(m) and _UNIT.get(m) == "failed" and not _off(m) and not start_failed(m) and not _killed(m):
+            gone[m] = _said(_unit(m))
     counts = lease_counts()
     # A call that is said to be running but whose server has had nothing in progress for a while is not running: the
     # process died, or the connection did. Being slow is never a reason: a server that is working keeps its turn.
@@ -566,6 +678,19 @@ def step(now=None):
                 counts.pop(m, None)
                 stop.append(m)
                 did.append(f"remove {m} (it no longer fits the groups or the hardware numbers)")
+        for m, said in gone.items():   # it gives up its turn and asks for none until Apply all or Hold to start
+            if m not in loaded:
+                continue
+            loaded.remove(m)
+            since.pop(m, None)
+            w.pop(m, None)   # its call that was waiting does not get the turn back in this pass
+            fails = start_failed()
+            f = _model_file(m)
+            fails[m] = {"file": f, "said": said, "at": now}
+            _save_failed(fails)
+            clear_want(m)
+            agent.log(f"turns: the {NICE[m]}'s server stopped while loading {f}; not tried again until Apply all or Hold to "
+                      f"start. llama-server said: {said[0] if said else '(its journal has no lines)'}")
         first, _ADOPTED[0] = not _ADOPTED[0], True
         if first:   # the first look since this manager started (an update, a restart): the saved list may be out of date
             loaded = [m for m in loaded if m in running or _external(m)]   # a local model that is not up is not loaded

@@ -159,6 +159,8 @@ def set_failed(model, text):
 
 
 def apply_now(model, vals):
+    import turns
+    turns.clear_start_failed(model)   # Apply all: a server that stopped while loading is tried again
     new = settings.load()
     before = dict(new[model])
     new[model].update(vals)

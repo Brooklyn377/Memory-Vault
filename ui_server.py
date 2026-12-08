@@ -326,6 +326,9 @@ def register(app, authed):
     async def apply_all(request: Request):
         need(request)
         d = await request.json()
+        import turns
+        for _m in turns.MODELS:   # Apply all: a local server that stopped while loading is tried again, changed or not
+            turns.clear_start_failed(_m)
         try:
             import ui_settings
             jobs, _, direct, ext_jobs = _plan(d)
