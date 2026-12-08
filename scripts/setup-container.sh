@@ -120,6 +120,7 @@ run "$APP/venv/bin/pip" install -q --disable-pip-version-check -r "$APP/requirem
 run "$APP/venv/bin/python" -m py_compile "$APP"/*.py
 run install -m 755 "$SRC/scripts/memory-agent-update" /usr/local/bin/memory-agent-update
 run install -m 755 "$SRC/scripts/memory-agent-backend" /usr/local/bin/memory-agent-backend
+run install -m 755 "$SRC/scripts/memory-agent-llama" /usr/local/bin/memory-agent-llama
 run install -D -m 644 "$SRC/scripts/backend-packages.sh" /usr/local/lib/memory-agent/backend-packages.sh
 [[ -n "$VERSION" ]] && printf '%s\n' "$VERSION" | write_file "$APP/VERSION" 644
 # Where memory-agent-update gets new code. Written once; edit it to follow another branch.

@@ -154,7 +154,10 @@ The full path is needed with `pct exec`, which does not search `/usr/local/bin`.
 container's own console.) An update backs up the current code, replaces the
 code and Python packages, restarts the services and checks that the web page answers. If that check fails it
 puts the old code back by itself. Your login, settings, models and vault are never touched. llama.cpp is not
-rebuilt. The repository and branch it follows are in `/etc/memory-agent/source`.
+rebuilt by an update. To get a newer llama.cpp (a new model may need one), use **Settings → Updates → llama.cpp**: it
+shows the release this container's llama-server was built from and the newest release, builds the newest one for the CPU
+or GPU in use and switches to it only if the build works (the model servers that are running restart), and can put the
+previous build back. The external servers keep their own llama.cpp. The repository and branch it follows are in `/etc/memory-agent/source`.
 
 ## Uninstall
 Everything lives in the container. Stop it and delete it in the Proxmox web interface, or on the host:

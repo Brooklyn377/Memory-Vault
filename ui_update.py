@@ -1,6 +1,7 @@
 """Settings page, Updates: the installed and newest version, Check now, Update now, and the update's progress."""
 from fastapi import APIRouter, HTTPException, Request
 
+import llamacpp
 import updates
 
 
@@ -43,6 +44,39 @@ def register(app, authed):
     def progress(request: Request):
         need(request)
         return updates.progress()
+
+    @router.get("/api/llama/status")
+    def llama_status(request: Request):
+        need(request)
+        return llamacpp.status()
+
+    @router.post("/api/llama/check")
+    def llama_check(request: Request):
+        need(request)
+        return llamacpp.check()
+
+    @router.post("/api/llama/update")
+    async def llama_update(request: Request):
+        need(request)
+        try:
+            llamacpp.update((await request.json()).get("tag"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True}
+
+    @router.post("/api/llama/previous")
+    def llama_previous(request: Request):
+        need(request)
+        try:
+            llamacpp.put_back()
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True}
+
+    @router.get("/api/llama/progress")
+    def llama_progress(request: Request):
+        need(request)
+        return llamacpp.progress()
 
     app.include_router(router)
 
@@ -110,6 +144,41 @@ const go=h("button",{class:"pri",onclick:async function(){
  const r=await fetch("/api/update/apply",{method:"POST"});const j=await r.json().catch(function(){return{}});
  if(!r.ok){msg.textContent=j.detail||"Could not start the update";return}follow()}},"Update now");
 $("#upd").replaceChildren(h("div",{class:"card"},h("h3",{},"Updates"),info,h("div",{style:"margin-top:8px"},go,check),msg,changes,recent,log));
+load();
+})();
+</script>
+<div id="llm"></div>
+<script>
+// llama.cpp in this container: the release it was built from, the newest one, Update llama.cpp and putting the previous build back.
+(function(){
+const when=function(t){return t?new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}):"never"};
+const ver=function(v){return /^commit /.test(v)?v+" (release not recorded)":v};
+const HW={cpu:"CPU",vulkan:"GPU (Vulkan)",cuda:"GPU (CUDA)",rocm:"GPU (ROCm)"};
+const info=h("div",{}),btns=h("div",{style:"margin-top:8px"}),msg=h("div",{class:"mut"});
+const log=h("pre",{style:"white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;max-height:40vh;overflow:auto;display:none"});
+let S={},polling=false;
+function show(s){S=s;
+ info.replaceChildren(h("div",{},"Built: ",h("b",{},ver(s.built)),s.latest?" · newest release: ":"",s.latest?h("b",{},s.latest):""),
+  h("div",{class:"mut"},(s.error?"Last check failed: "+s.error+".":s.available?"A newer release is available.":s.latest?"Up to date.":"")+" Checked "+when(s.at)+"; it checks when you open this page."));
+ btns.replaceChildren(...(s.available&&!s.running?[go]:[]),...(s.previous&&!s.running?[h("button",{onclick:back},"Put back the previous llama.cpp ("+ver(s.previous)+")")]:[]))}
+async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});const j=await r.json().catch(function(){return{}});
+ if(!r.ok){msg.textContent=j.detail||"Could not start it";return false}return true}
+const go=h("button",{class:"pri",onclick:async function(){const t=S.latest;
+ if(!await window.warnPop("Update llama.cpp?",["llama.cpp release "+t+" is downloaded and built for this container's "+(HW[S.backend]||S.backend)+". This takes a while; the models keep working meanwhile.","If the build works, it replaces the current one and the local model servers that are running restart: any call running on them is cut off and done again afterwards. If the build fails, nothing changes.","This changes every model that runs on this machine. The external servers keep their own llama.cpp."],"Update llama.cpp","Not now"))return;
+ if(await post("/api/llama/update",{tag:t}))follow()}},"Update llama.cpp");
+async function back(){
+ if(!await window.warnPop("Put back the previous llama.cpp?",["The previous build ("+ver(S.previous)+") replaces the current one ("+ver(S.built)+") at once, and the local model servers that are running restart: any call running on them is cut off and done again afterwards."],"Put it back","Keep the current one"))return;
+ if(await post("/api/llama/previous"))follow()}
+async function follow(){if(polling)return;polling=true;log.style.display="";btns.replaceChildren();msg.textContent="Updating llama.cpp. Its output is below.";
+ while(true){await new Promise(function(r){setTimeout(r,2000)});
+  try{const p=await api("/api/llama/progress");log.textContent=p.log.join("\n");log.scrollTop=log.scrollHeight;
+   if(!p.running){const last=p.log.length?p.log[p.log.length-1]:"",m=/^done: llama\.cpp (.+) is in use$/.exec(last);
+    msg.textContent=m?"Done: llama.cpp "+m[1]+" is in use.":"The build did not go through; the previous llama.cpp is still in use. Its output is below.";
+    polling=false;show(await api("/api/llama/status"));return}}
+  catch(e){}}}
+async function load(){try{const s=await api("/api/llama/status");show(s);if(s.running){follow();return}
+ show(await api("/api/llama/check",{method:"POST"}))}catch(e){}}
+$("#llm").replaceChildren(h("div",{class:"card"},h("h3",{},"llama.cpp"),info,btns,msg,log));
 load();
 })();
 </script>

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Updates llama.cpp in this container to one llama.cpp release, or puts the previous build back. The Settings page runs it
+# (Settings > Updates, llama.cpp) as its own systemd job; it can also be run by hand.
+#   memory-agent-llama b7342        build that release for the backend in use (/etc/memory-agent/backend) and switch to it
+#   memory-agent-llama --previous   put back the build from before the last switch (the current one is kept in its place)
+# The new llama-server is built beside the current one and swapped in only if the build works, so a failed build changes
+# nothing. The current one is kept as llama-server.prev, and the release each was built from in /etc/memory-agent/llama-release
+# (and llama-release.prev). The model servers that are running restart afterwards. The external servers keep their own llama.cpp.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LLAMA=/opt/llama.cpp
+BIN="$LLAMA/build/bin/llama-server"
+REL=/etc/memory-agent/llama-release
+CHOICE=/etc/memory-agent/backend
+UNITS=(llama-server memory-reviewer memory-assistant-llm memory-curator-llm)
+
+die() { echo "error: $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "run as root"
+exec 9>/run/memory-agent-llama.lock
+flock -n 9 || die "a llama.cpp update is already running"
+
+current() {   # the release the llama-server in use was built from, or its commit when that was not recorded
+    if [[ -s "$REL" ]]; then cat "$REL"; return; fi
+    local c
+    c="$("$BIN" --version 2>&1 | sed -n 's/.*(\([0-9a-f]\{7,\}\)).*/\1/p' | head -n 1 || true)"
+    echo "commit ${c:-unknown}"
+}
+restart_running() {
+    local running
+    mapfile -t running < <(for u in "${UNITS[@]}"; do systemctl is-active --quiet "$u" && echo "$u"; done)
+    if (( ${#running[@]} )); then
+        echo "== Restarting ${running[*]}"
+        systemctl restart "${running[@]}"
+    fi
+}
+
+if [[ "${1:-}" == --previous ]]; then
+    [[ -x "$BIN.prev" ]] || die "no previous llama.cpp is kept"
+    now="$(current)"
+    was="$(cat "$REL.prev" 2>/dev/null || echo "commit unknown")"
+    echo "== Putting back $was"
+    mv -f "$BIN" "$BIN.swap"
+    mv -f "$BIN.prev" "$BIN"
+    mv -f "$BIN.swap" "$BIN.prev"
+    printf '%s\n' "$now" > "$REL.prev"
+    printf '%s\n' "$was" > "$REL"
+    restart_running
+    echo "done: llama.cpp $was is in use"
+    exit 0
+fi
+
+tag="${1:-}"
+[[ "$tag" =~ ^b[0-9]+$ ]] || die "that is not a llama.cpp release name (like b7342)"
+[[ -d "$LLAMA/.git" ]] || die "llama.cpp is not at $LLAMA"
+backend="$(cat "$CHOICE" 2>/dev/null || echo cpu)"
+
+echo "== Getting llama.cpp $tag"
+git -C "$LLAMA" fetch -q --depth 1 --force origin "+refs/tags/$tag:refs/tags/$tag"
+git -C "$LLAMA" checkout -q --force --detach "$tag"
+
+opts=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=OFF)
+if [[ "$backend" != cpu ]]; then   # the packages the backend needs (already there, unless a newer llama.cpp needs more) and its cmake options
+    . /usr/local/lib/memory-agent/backend-packages.sh
+    apt-get update -q
+    backend_prepare "$backend" || die "could not set up $backend; nothing was changed"
+    opts+=("${GPUOPTS[@]}")
+fi
+
+echo "== Building llama-server for: $backend (this takes a while)"
+new="$LLAMA/build-update"
+rm -rf "$new"
+trap 'rm -rf "$new"' EXIT
+cmake -S "$LLAMA" -B "$new" "${opts[@]}" || die "the build did not go through; nothing was changed"
+cmake --build "$new" --target llama-server -j "$(nproc)" || die "the build did not go through; nothing was changed"
+[[ -x "$new/bin/llama-server" ]] || die "the build made no llama-server; nothing was changed"
+"$new/bin/llama-server" --version >/dev/null 2>&1 || die "the new llama-server does not run; nothing was changed"
+
+now="$(current)"
+echo "== Switching to it (the previous one is kept: $now)"
+mkdir -p "$LLAMA/build/bin"
+if [[ -x "$BIN" ]]; then
+    cp -f "$BIN" "$BIN.prev"
+    printf '%s\n' "$now" > "$REL.prev"
+fi
+install -m 755 "$new/bin/llama-server" "$BIN.new"
+mv -f "$BIN.new" "$BIN"
+printf '%s\n' "$tag" > "$REL.tmp"
+mv -f "$REL.tmp" "$REL"
+restart_running
+echo "done: llama.cpp $tag is in use"
