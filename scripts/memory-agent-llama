@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Updates llama.cpp in this container to one llama.cpp release, or puts the previous build back. The Settings page runs it
 # (Settings > Updates, llama.cpp) as its own systemd job; it can also be run by hand.
-#   memory-agent-llama b7342        build that release for the backend in use (/etc/memory-agent/backend) and switch to it
+#   memory-agent-llama v1.1.1       build that release (or a build such as b13075) for the backend in use (/etc/memory-agent/backend) and switch to it
 #   memory-agent-llama --previous   put back the build from before the last switch (the current one is kept in its place)
 # The new llama-server is built beside the current one and swapped in only if the build works, so a failed build changes
 # nothing. The current one is kept as llama-server.prev, and the release each was built from in /etc/memory-agent/llama-release
@@ -51,7 +51,7 @@ if [[ "${1:-}" == --previous ]]; then
 fi
 
 tag="${1:-}"
-[[ "$tag" =~ ^b[0-9]+$ ]] || die "that is not a llama.cpp release name (like b7342)"
+[[ "$tag" =~ ^(b[0-9]+|v[0-9]+(\.[0-9]+){1,3})$ ]] || die "that is not a llama.cpp release or build name (like v1.1.1 or b13075)"
 [[ -d "$LLAMA/.git" ]] || die "llama.cpp is not at $LLAMA"
 backend="$(cat "$CHOICE" 2>/dev/null || echo cpu)"
 

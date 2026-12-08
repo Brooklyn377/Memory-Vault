@@ -19,8 +19,8 @@ CHECK = agent.STATE / "llama_check.json"
 REL = Path("/etc/memory-agent/llama-release")   # written by the tool: the release the llama-server in use was built from
 BIN = Path("/opt/llama.cpp/build/bin/llama-server")
 BACKEND = Path("/etc/memory-agent/backend")
-TAG = re.compile(r"b\d+")
-NEWEST = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+TAG = re.compile(r"b\d+|v\d+(?:\.\d+){1,3}")   # a build (b13075, one for every change) or a release (v1.1.1)
+API = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 
 
 def _read(p):
@@ -51,11 +51,20 @@ def previous():
     return _read(REL.with_name("llama-release.prev")) or "commit unknown"
 
 
-def newer(built_now, latest):
-    """True if the newest release is newer than the build in use (always, for a build whose release is not recorded)."""
-    if not TAG.fullmatch(latest or ""):
+def _num(tag):
+    return tuple(int(x) for x in re.findall(r"\d+", tag))
+
+
+def newer(built_now, tag, built_at="", tag_at=""):
+    """True if tag (a release or a build) is newer than the one in use: always when the one in use was not recorded; by
+    number when both are the same kind; else by when GitHub published them."""
+    if not TAG.fullmatch(tag or "") or tag == built_now:
         return False
-    return not TAG.fullmatch(built_now) or int(latest[1:]) > int(built_now[1:])
+    if not TAG.fullmatch(built_now):
+        return True
+    if built_now[0] == tag[0]:
+        return _num(tag) > _num(built_now)
+    return bool(built_at and tag_at) and tag_at > built_at
 
 
 def status():
@@ -65,9 +74,12 @@ def status():
     except (OSError, ValueError):
         c = {}
     b = built()
-    latest = str(c.get("latest") or "")
-    return {"built": b, "previous": previous(), "backend": _read(BACKEND) or "cpu", "latest": latest,
-            "available": newer(b, latest), "at": c.get("at", 0), "error": str(c.get("error") or ""), "running": running()}
+    latest, build = str(c.get("latest") or ""), str(c.get("build") or "")
+    at = c.get("published") if isinstance(c.get("published"), dict) else {}
+    return {"built": b, "previous": previous(), "backend": _read(BACKEND) or "cpu", "latest": latest, "build": build,
+            "available": newer(b, latest, at.get(b, ""), at.get(latest, "")),
+            "build_available": build != latest and newer(b, build, at.get(b, ""), at.get(build, "")),
+            "at": c.get("at", 0), "error": str(c.get("error") or ""), "running": running()}
 
 
 def check():
@@ -77,14 +89,31 @@ def check():
         old = old if isinstance(old, dict) else {}
     except (OSError, ValueError):
         old = {}
-    st = {"at": time.time(), "latest": str(old.get("latest") or ""), "error": ""}
-    try:
-        req = urllib.request.Request(NEWEST, headers={"Accept": "application/vnd.github+json", "User-Agent": "memory-agent"})
+    st = {"at": time.time(), "latest": str(old.get("latest") or ""), "build": str(old.get("build") or ""),
+          "published": old.get("published") if isinstance(old.get("published"), dict) else {}, "error": ""}
+
+    def get(path):
+        req = urllib.request.Request(API + path, headers={"Accept": "application/vnd.github+json", "User-Agent": "memory-agent"})
         with urllib.request.urlopen(req, timeout=20) as r:
-            tag = str(json.load(r).get("tag_name") or "")
+            return json.load(r)
+    try:
+        rel = get("/latest")   # the newest release (GitHub's "latest": not a pre-release)
+        tag = str(rel.get("tag_name") or "")
         if not TAG.fullmatch(tag):
             raise ValueError(f"GitHub gave {tag[:40]!r} as the newest release")
-        st["latest"] = tag
+        pub = {tag: str(rel.get("published_at") or "")}
+        builds = [r for r in get("?per_page=20") if re.fullmatch(r"b\d+", str(r.get("tag_name") or ""))]   # builds are pre-releases
+        if not builds:
+            raise ValueError("GitHub listed no recent llama.cpp build")
+        build = str(builds[0]["tag_name"])
+        pub[build] = str(builds[0].get("published_at") or "")
+        b = built()
+        if TAG.fullmatch(b) and b not in pub:   # when the one in use came out, to compare a build with a release
+            try:
+                pub[b] = str(get("/tags/" + b).get("published_at") or "")
+            except Exception:
+                pass
+        st.update(latest=tag, build=build, published=pub)
     except Exception as e:
         st["error"] = f"{type(e).__name__}: {str(e)[:150]}"
     tmp = CHECK.with_suffix(".tmp")
@@ -112,7 +141,7 @@ def update(tag):
     """Build that release and switch to it, as its own systemd job."""
     tag = str(tag or "")
     if not TAG.fullmatch(tag):
-        raise ValueError("that is not a llama.cpp release name (like b7342)")
+        raise ValueError("that is not a llama.cpp release or build name (like v1.1.1 or b13075)")
     _run(tag)
     agent.log(f"update: llama.cpp {tag} started from the Settings page")
 

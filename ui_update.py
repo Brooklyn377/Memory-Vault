@@ -149,7 +149,7 @@ load();
 </script>
 <div id="llm"></div>
 <script>
-// llama.cpp in this container: the release it was built from, the newest one, Update llama.cpp and putting the previous build back.
+// llama.cpp in this container: what it was built from, the newest release and build, updating to either, and putting the previous build back.
 (function(){
 const when=function(t){return t?new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}):"never"};
 const ver=function(v){return /^commit /.test(v)?v+" (release not recorded)":v};
@@ -158,14 +158,15 @@ const info=h("div",{}),btns=h("div",{style:"margin-top:8px"}),msg=h("div",{class
 const log=h("pre",{style:"white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;max-height:40vh;overflow:auto;display:none"});
 let S={},polling=false;
 function show(s){S=s;
- info.replaceChildren(h("div",{},"Built: ",h("b",{},ver(s.built)),s.latest?" · newest release: ":"",s.latest?h("b",{},s.latest):""),
-  h("div",{class:"mut"},(s.error?"Last check failed: "+s.error+".":s.available?"A newer release is available.":s.latest?"Up to date.":"")+" Checked "+when(s.at)+"; it checks when you open this page."));
- btns.replaceChildren(...(s.available&&!s.running?[go]:[]),...(s.previous&&!s.running?[h("button",{onclick:back},"Put back the previous llama.cpp ("+ver(s.previous)+")")]:[]))}
+ info.replaceChildren(h("div",{},"Built: ",h("b",{},ver(s.built)),s.latest?" · newest release: ":"",s.latest?h("b",{},s.latest):"",s.build?" · newest build: ":"",s.build?h("b",{},s.build):""),
+  h("div",{class:"mut"},(s.error?"Last check failed: "+s.error+".":s.available?"A newer release is available.":s.build_available?"A newer build is available.":s.latest?"Up to date.":"")+" Checked "+when(s.at)+"; it checks when you open this page."));
+ btns.replaceChildren(...(s.available&&!s.running?[go]:[]),...(s.build_available&&!s.running?[h("button",{onclick:function(){update(S.build,true)}},"Update to the newest build ("+s.build+")")]:[]),...(s.previous&&!s.running?[h("button",{onclick:back},"Put back the previous llama.cpp ("+ver(s.previous)+")")]:[]))}
 async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});const j=await r.json().catch(function(){return{}});
  if(!r.ok){msg.textContent=j.detail||"Could not start it";return false}return true}
-const go=h("button",{class:"pri",onclick:async function(){const t=S.latest;
- if(!await window.warnPop("Update llama.cpp?",["llama.cpp release "+t+" is downloaded and built for this container's "+(HW[S.backend]||S.backend)+". This takes a while; the models keep working meanwhile.","If the build works, it replaces the current one and the local model servers that are running restart: any call running on them is cut off and done again afterwards. If the build fails, nothing changes.","This changes every model that runs on this machine. The external servers keep their own llama.cpp."],"Update llama.cpp","Not now"))return;
- if(await post("/api/llama/update",{tag:t}))follow()}},"Update llama.cpp");
+const go=h("button",{class:"pri",onclick:function(){update(S.latest,false)}},"Update llama.cpp");
+async function update(t,isBuild){
+ if(!await window.warnPop(isBuild?"Update to the newest build?":"Update llama.cpp?",[...(isBuild?["Builds come out with every change to llama.cpp and are less tested than releases. Take one when a model needs something newer than the last release."]:[]),"llama.cpp "+(isBuild?"build ":"release ")+t+" is downloaded and built for this container's "+(HW[S.backend]||S.backend)+". This takes a while; the models keep working meanwhile.","If the build works, it replaces the current one and the local model servers that are running restart: any call running on them is cut off and done again afterwards. If the build fails, nothing changes.","This changes every model that runs on this machine. The external servers keep their own llama.cpp."],"Update llama.cpp","Not now"))return;
+ if(await post("/api/llama/update",{tag:t}))follow()}
 async function back(){
  if(!await window.warnPop("Put back the previous llama.cpp?",["The previous build ("+ver(S.previous)+") replaces the current one ("+ver(S.built)+") at once, and the local model servers that are running restart: any call running on them is cut off and done again afterwards."],"Put it back","Keep the current one"))return;
  if(await post("/api/llama/previous"))follow()}
