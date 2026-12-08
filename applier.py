@@ -126,6 +126,7 @@ def _pid(model):
     return r.stdout.strip()
 
 
+NICE = {"qwen": "Sweeper", "gpt": "Reviewer", "cur": "Curator", "pa": "Assistant", "hp": "Helper"}
 FAILED = agent.STATE / "apply_failed.json"   # {model: what the card says} for the last Apply all that did not take
 
 
@@ -149,8 +150,9 @@ def set_failed(model, text):
 
 
 def apply_now(model, vals):
-    """Save these settings and restart the model's server with them if it is running. Nothing is waited for and nothing is
-    ever put back: loading may take long on old hardware. A server that stops while loading is caught by the turn manager
+    """Save these settings and restart the model's server with them if it is running and has its turn, then wait until it
+    is ready or has stopped, so the models of one Apply all load one after another. A model without its turn loads with
+    them when its turn comes. Nothing is ever put back: loading may take long on old hardware. A server that stops while loading is caught by the turn manager
     (turns.py), which keeps the settings and shows on the card what llama-server said."""
     import turns
     turns.clear_start_failed(model)   # Apply all: a server that stopped while loading is tried again
@@ -161,7 +163,9 @@ def apply_now(model, vals):
     try:
         settings.save(new)
         write_env(model, new[model])
-        if _active(model):
+        restart = _active(model) and _has_turn(model)
+        if restart:
+            old = _pid(model)
             subprocess.run(["systemctl", "restart", "--no-block", UNIT[model]], check=True, timeout=30)
     except Exception as e:
         _atomic(LAST, json.dumps({"model": model, "at": now, "error": f"{type(e).__name__}: {str(e)[:100]}"}))
@@ -170,7 +174,34 @@ def apply_now(model, vals):
     _atomic(LAST, json.dumps({"model": model, "at": now, "before": {k: before[k] for k in KEYS},
                               "after": {k: new[model][k] for k in KEYS}}))
     set_failed(model, "")
+    if not restart:
+        if _active(model):
+            agent.log(f"settings: saved the {NICE.get(model, model)}'s new settings; it does not have its turn now, so it "
+                      f"loads with them when its turn comes")
+        return
     agent.log(f"settings: restarted {UNIT[model]} with {new[model]['model_file']}, context {new[model]['context']}")
+    _wait_up(model, old)   # the next model in this Apply all restarts only after this one is ready or has stopped
+
+
+def _has_turn(model):
+    """True if this model may load now: it has its turn, or it takes no turns (the manager is not running, or you
+    loaded it by hand with its slider off)."""
+    try:
+        import power
+        import turns
+        return not turns.managed(model) or power.off(model) or model in turns.active()["group"]
+    except Exception:
+        return True
+
+
+def _wait_up(model, old_pid):
+    """Wait, with no time limit (old hardware can take long), until the restarted server is ready or has stopped."""
+    while True:
+        time.sleep(2)
+        if not _active(model):
+            return
+        if _pid(model) not in ("", "0", old_pid) and health(model) == "ready":
+            return
 
 
 def _loop():
