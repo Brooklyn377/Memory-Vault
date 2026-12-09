@@ -59,7 +59,7 @@ def ask(system, user, budget=None):
 def unwrap(text):
     """A model's reply with its <think> blocks taken out and the wrappers models like to put around their JSON taken off:
     one Markdown code fence around the whole reply (```json ... ```), and the tool-call tags of other formats (WRAPS:
-    <tool_call>, <function>, <parameter>, <invoke>) as opening tags at its start and closing tags at its end, any number,
+    <tool_call>, <function>, <parameter>, <invoke>, <result>) as opening tags at its start and closing tags at its end, any number,
     also without their partner (chat templates often eat one), in any nesting. Nothing else is touched: text beside the
     JSON stays, to be checked and sent back."""
     s = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL).strip()
@@ -77,7 +77,7 @@ def unwrap(text):
             return s
 
 
-WRAPS = ("tool_call", "function", "parameter", "invoke")   # tags models add around their JSON, from other tool-call formats
+WRAPS = ("tool_call", "function", "parameter", "invoke", "result")   # tags models add around their JSON, from other tool-call formats
 
 
 def parse_json(text):
