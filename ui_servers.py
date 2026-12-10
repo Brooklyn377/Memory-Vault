@@ -105,6 +105,37 @@ function modelsBox(p){
   h("div",{class:"fld"},h("label",{},"Download from a link (a .gguf file; it downloads on that machine)"),link),
   h("button",{class:"pri",onclick:function(){download(false)}},"Download"),msg);
  d.refresh=refresh;return d}
+// llama.cpp on that machine: which build its runner uses, the newest one it can take, Update and Put back.
+// Asked when the server's section opens; while an update runs it is asked again every 3 s.
+function llamaBox(p){
+ const line=h("div",{class:"mut"}),note=h("div",{class:"mut"}),bad=h("div",{style:"color:#ef4444;font-weight:600;margin:4px 0"}),btns=h("div",{});
+ const d=h("div",{style:"margin-top:10px;display:none"},line,bad,note,btns);let L=null,timer=null;
+ const b=function(x){return x||"unknown"};
+ async function act(path,title,items,yes){
+  if(!await window.warnPop(title,items,yes,"Cancel"))return;
+  const r=await postJ(path,{id:p.id,tag:L.newest});if(!r.ok){note.textContent=r.detail;return}refresh(false)}
+ function draw(){
+  if(!L||!L.kind){d.style.display="none";return}   // a runner too old to say
+  d.style.display="";btns.replaceChildren();bad.hidden=true;note.textContent="";
+  if(L.error){line.textContent=L.error;return}
+  line.textContent="llama.cpp on this machine: "+b(L.build)+" ("+L.backend+(L.kind==="container"?", container image":"")+")"+
+   (L.newest?" · newest build"+(L.kind==="container"?" with an image":"")+": "+L.newest:L.newest_error?" · newest build: unknown ("+L.newest_error+")":"");
+  if(L.busy){note.textContent="Updating: "+L.step;return}
+  const r=L.result;
+  if(r&&Date.now()/1000-r.id<900){   // what the last update or Put back did, for 15 minutes
+   const t=r.error?r.error:!r.ok?"llama.cpp "+r.build+" is in use, but llama-server stopped while loading "+r.model+". Put back "+r.previous+" on the Servers card to go back."+
+    ((r.log||[]).length?" llama-server said: "+r.log.slice(-3).filter(function(x){return String(x).trim()}).map(function(x){return String(x).slice(-200)}).join(" | "):""):"";
+   if(t){bad.textContent=t;bad.hidden=false}else note.textContent="Done: llama.cpp "+r.build+" is in use on "+p.name+"."}
+  if(L.available)btns.append(h("button",{onclick:function(){act("/api/servers/llama/update","Update llama.cpp on "+p.name+"?",
+   ["Builds come out with every change to llama.cpp and are less tested than releases.",p.name+" switches from "+b(L.build)+" to "+L.newest+". A model running there restarts with it."],"Update")}},
+   "Update to the newest build ("+L.newest+")"));
+  else if(L.newest&&!note.textContent)note.textContent="This is the newest build.";
+  if(L.previous)btns.append(h("button",{onclick:function(){act("/api/servers/llama/previous","Put back "+L.previous+" on "+p.name+"?",
+   ["A model running there restarts with it."],"Put back")}},"Put back "+L.previous))}
+ async function refresh(check){clearTimeout(timer);
+  try{L=await api("/api/servers/llama?id="+encodeURIComponent(p.id)+(check?"&check=1":""));draw();if(L.busy)timer=setTimeout(function(){refresh(false)},3000)}
+  catch(e){if(e){d.style.display="";line.textContent=e.message||String(e)}}}
+ d.refresh=refresh;return d}
 function field(l,el){return h("div",{class:"fld"},h("label",{},l),el)}
 function serverForm(p,isNew){
  const name=h("input",{type:"text",maxlength:"60",placeholder:"a name, e.g. Gaming PC"});name.value=p.name||"";
@@ -131,6 +162,7 @@ function serverForm(p,isNew){
   const r=await postJ("/api/servers/delete",{id:p.id});if(!r.ok){msg.textContent=r.detail;return}
   await loadServers();window.refreshServers&&window.refreshServers()}},"Remove");
  const mb=isNew||!p.runner?null:modelsBox(p);
+ const lb=isNew||!p.runner?null:llamaBox(p);
  const d=h("details",{class:"sec"},h("summary",{},isNew?"New server":p.name+" · "+p.url+" · "+p.limit+" at a time"),
   field("Name",name),field("Address",url),field("Type",api_),field("API key",key),field("Clear the saved key",kc),
   field("Server is outside my network: send my notes to it",ack),
@@ -138,8 +170,8 @@ function serverForm(p,isNew){
   field("Runner address",run),field("Runner token",rk),field("Clear the saved token",rc),
   field("Models that may work on it at the same time",lim),
   mb,
-  test,save,isNew?null:del,msg);
- if(mb)d.ontoggle=function(){if(d.open)mb.refresh()};
+  test,save,isNew?null:del,msg,lb);
+ if(mb||lb)d.ontoggle=function(){if(d.open){if(mb)mb.refresh();if(lb)lb.refresh(true)}};
  d.open=isNew;return d}
 async function loadServers(){try{const d=await api("/api/servers");SERVERS=d.servers;
  const add=h("button",{class:"pri",style:"margin-top:8px",onclick:function(){add.before(serverForm({},true))}},"Add server");

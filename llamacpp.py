@@ -1,7 +1,7 @@
 """Settings > Updates, llama.cpp: which llama.cpp release this container's llama-server was built from, the newest release
 on GitHub, and switching to it or putting the previous build back. Both run /usr/local/bin/memory-agent-llama as its own
 systemd job (UNIT), so the build goes on whatever happens to the web service. Its output goes to LOG, which the page shows.
-The external servers keep their own llama.cpp."""
+The external servers are updated by their own runners, from their section on the Servers card."""
 import json
 import os
 import re

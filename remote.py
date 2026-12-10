@@ -531,6 +531,48 @@ def register(app, authed):
         agent.log(f"settings: deleted the model file {name} on the server {sid}")
         return {"ok": True}
 
+    @router.get("/api/servers/llama")
+    async def server_llama(request: Request, id: str = "", check: int = 0):
+        """Which llama.cpp the server's runner uses, the newest build it can take, and an update running there.
+        {} for a runner too old to say."""
+        need(request)
+        if check:   # when the server's section opens: the runner asks GitHub at most every 10 minutes
+            try:
+                await asyncio.to_thread(server_runner, id, "POST", "/llama/check", {}, 120)
+            except ValueError:
+                pass   # an older runner; the status below says what there is
+        st = await asyncio.to_thread(_runner_status, id)
+        return st.get("llama") or {}
+
+    @router.post("/api/servers/llama/update")
+    async def server_llama_update(request: Request):
+        need(request)
+        d = await request.json()
+        sid, tag = str(d.get("id", "")), str(d.get("tag", ""))
+        if not re.fullmatch(r"b\d+", tag):
+            raise HTTPException(status_code=400, detail=f'that is not a llama.cpp build name (like b13132): "{tag[:40]}"')
+        await to_runner(sid, "POST", "/llama/update", {"tag": tag})
+        _stop_calls(sid)   # the model there restarts with the new build, as with Apply all
+        return {"ok": True}
+
+    @router.post("/api/servers/llama/previous")
+    async def server_llama_previous(request: Request):
+        need(request)
+        sid = str((await request.json()).get("id", ""))
+        await to_runner(sid, "POST", "/llama/previous", {})
+        _stop_calls(sid)
+        return {"ok": True}
+
+    def _runner_status(sid):
+        try:
+            return server_runner(sid, "GET", "/status", timeout=120)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    def _stop_calls(sid):
+        import runner_update
+        runner_update._stop_calls(sid)
+
     @router.post("/api/servers/notice/dismiss")
     async def notice_dismiss(request: Request):
         if not authed(request):

@@ -669,6 +669,8 @@ def _restart():
     """Run the new file in this same process (as a service or in a terminal alike). A llama-server program it started is
     stopped first so the new runner can start it again on its port; a container keeps running."""
     time.sleep(1)   # the reply to /update goes out first
+    while llama["busy"]:   # a llama.cpp update finishes first
+        time.sleep(2)
     with state["lock"]:
         c = load()
         if not c.get("container"):
@@ -676,12 +678,445 @@ def _restart():
         os.execv(sys.executable, [sys.executable, str(SELF)] + sys.argv[1:])
 
 
+# ---------- llama.cpp itself: which build runs here, and switching to another build from GitHub ----------
+# The agent sends only a build name (b13132). A program runner downloads llama.cpp's own archive for this system,
+# processor and backend from GitHub, checks it against the sha256 GitHub lists for it, unpacks it into its own folder
+# (BUILDS/<build>, your own files are never touched) and points the settings at it. A container runner switches to that
+# build's llama.cpp image. The one before is kept for Put back.
+GH = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+GHCR = "ghcr.io/ggml-org/llama.cpp"
+BUILDS = HERE / "llama.cpp"
+BUILD = re.compile(r"b\d+")
+IMAGE = re.compile(r"(?:ghcr\.io/)?ggml-org/llama\.cpp:server(?:-(?!b\d)([a-z][a-z0-9]*))?(?:-(b\d+|v\d+(?:\.\d+)+))?")
+GPU_LIB = re.compile(r"(?:lib)?ggml-(vulkan|cuda|hip|sycl|metal|opencl|musa|openvino|cann)\.(?:so|dll|dylib)")
+NICE_BK = {"vulkan": "Vulkan", "cuda": "CUDA", "rocm": "ROCm", "sycl": "SYCL", "metal": "Metal", "cpu": "CPU", "opencl": "OpenCL",
+           "musa": "MUSA", "openvino": "OpenVINO", "cann": "CANN", "intel": "SYCL"}
+FLAVOR_BK = {"": "cpu", "cuda12": "cuda", "cuda13": "cuda", "intel": "sycl"}   # image flavor -> backend, when not the same word
+llama = {"busy": False, "step": "", "result": None, "info": {}, "check": {}}
+
+
+def _num(tag):
+    return int(re.sub(r"\D", "", tag) or 0)
+
+
+def _build_of(text):
+    """The build number from llama-server --version: "version: 1.1.1 (build 13075, commit abc1234)", or the older
+    "version: 13075 (abc1234)". -> "b13075", or ""."""
+    m = re.search(r"\(build (\d+)", text) or re.search(r"version: (\d+) \(", text)
+    return f"b{m.group(1)}" if m else ""
+
+
+def _system():
+    """(GitHub's word for this system, for this processor), or a plain reason why llama.cpp has no archives for it."""
+    import platform
+    osn = "ubuntu" if sys.platform.startswith("linux") else "win" if sys.platform == "win32" else "macos" if sys.platform == "darwin" else ""
+    mach = platform.machine().lower()
+    arch = "x64" if mach in ("x86_64", "amd64") else "arm64" if mach in ("aarch64", "arm64") else ""
+    return osn, arch, sys.platform, mach
+
+
+def _ask_program(path):
+    """What a llama-server program is: its build and its backend. Raises ValueError with what went wrong."""
+    try:
+        v = _run([path, "--version"], 60)
+        d = _run([path, "--list-devices"], 120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"{type(e).__name__}: {str(e)[:150]}")
+    build = _build_of(v.stdout + v.stderr)
+    if not build:
+        raise ValueError(f"llama-server --version said: {(v.stdout + v.stderr).strip()[:200] or 'nothing'}")
+    if sys.platform == "darwin":
+        return build, "metal"   # GitHub's macOS archives have one build per processor, with Metal
+    found = set()
+    try:
+        for f in Path(path).resolve().parent.iterdir():
+            m = GPU_LIB.fullmatch(f.name)
+            if m:
+                found.add(m.group(1))
+    except OSError:
+        pass
+    if not found:   # a build with its backends inside the program: the devices it lists say which
+        if "Available devices" not in d.stdout:
+            raise ValueError(f"llama-server --list-devices said: {(d.stdout + d.stderr).strip()[-200:] or 'nothing'}")
+        for line in d.stdout.splitlines():
+            m = re.match(r"\s+([A-Za-z]+)\d*:", line)
+            if m:
+                found.add(m.group(1).lower())
+    found = {{"hip": "rocm", "mtl": "metal"}.get(b, b) for b in found}
+    if len(found) > 1:
+        raise ValueError(f"it has more than one GPU backend ({', '.join(sorted(NICE_BK.get(b, b) for b in found))}), so which build to take is not clear")
+    return build, (found.pop() if found else "cpu")
+
+
+def llama_info(c):
+    """What runs here: {"kind", "build", "backend", "image"/"path", "error"}. Asked once per program or image."""
+    k = c.get("container")
+    key = ("image", k["image"]) if k else ("path", c.get("llama", ""))
+    if llama["info"].get("key") == key and not (llama["info"]["error"] and time.time() - llama["info"]["at"] > 300):
+        return llama["info"]
+    info = {"key": key, "kind": "container" if k else "program", "build": "", "backend": "", "error": "", "at": time.time()}
+    try:
+        if k:
+            m = IMAGE.fullmatch(k["image"])
+            if not m:
+                raise ValueError(f"This container's image is {k['image']}, not one of llama.cpp's own images ({GHCR}), so it cannot be updated from here.")
+            flavor = m.group(1) or ""
+            info.update(flavor=flavor, backend=FLAVOR_BK.get(flavor, flavor))
+            if m.group(2) and BUILD.fullmatch(m.group(2)):
+                info["build"] = m.group(2)
+            else:   # a tag that moves (server-vulkan) or a release: the image itself says which build it holds
+                r = _run([k["engine"], "run", "--rm", k["image"], "--version"], 300)
+                info["build"] = _build_of(r.stdout + r.stderr)
+                if not info["build"]:
+                    raise ValueError(f"Could not ask llama-server what it runs on: {(r.stdout + r.stderr).strip()[-200:] or 'it said nothing'}.")
+        else:
+            info["build"], info["backend"] = _ask_program(c["llama"])
+    except ValueError as e:
+        info["error"] = str(e) if str(e).startswith(("This container", "Could not")) else f"Could not ask llama-server what it runs on: {e}."
+    except (OSError, subprocess.TimeoutExpired) as e:
+        info["error"] = f"Could not ask llama-server what it runs on: {type(e).__name__}: {str(e)[:150]}."
+    llama["info"] = info
+    return info
+
+
+def _gh(path, timeout=30):
+    req = urllib.request.Request(GH + path, headers={"Accept": "application/vnd.github+json", "User-Agent": "memory-agent-runner"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _cuda_driver():
+    """The newest CUDA version this machine's NVIDIA driver supports, (13, 0), or None."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    r = _run(["nvidia-smi"], 30)
+    m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", r.stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _ver(s):
+    return tuple(int(x) for x in s.split("."))
+
+
+def _pick(assets, tag, info):
+    """The archive (and the CUDA runtime archive that goes with a CUDA build) for this machine among a build's GitHub
+    files. -> [asset, ...]. Raises ValueError with the reason when there is none, or more than one that could fit."""
+    osn, arch, plat, mach = _system()
+    bk = info["backend"]
+    where = f"{plat}, {mach}, {NICE_BK.get(bk, bk)}"
+    names = {a.get("name"): a for a in assets if isinstance(a, dict)}
+    if not osn or not arch:
+        raise ValueError(f"GitHub has no llama.cpp archive for this system, so this machine ({where}) cannot take llama.cpp {tag}. Nothing was changed.")
+    ext = r"zip" if osn == "win" else r"tar\.gz"
+    if osn == "macos":
+        pat = rf"llama-{tag}-bin-macos-{arch}\.tar\.gz"
+    elif bk == "cpu":
+        pat = rf"llama-{tag}-bin-ubuntu-{arch}\.tar\.gz" if osn == "ubuntu" else rf"llama-{tag}-bin-win-cpu-{arch}\.zip"
+    else:
+        pat = rf"llama-{tag}-bin-{osn}-{bk}(?:-(\d+(?:\.\d+)*))?-{arch}\.{ext}"
+    hits = [(n, re.fullmatch(pat, n)) for n in names]
+    hits = [(n, m) for n, m in hits if m]
+    want = f"llama-{tag}-bin-{osn}-{'' if bk == 'cpu' or osn == 'macos' else bk + '-'}{arch} archive"
+    if bk == "cuda" and hits:
+        drv = _cuda_driver()
+        if drv is None:
+            raise ValueError(f"nvidia-smi did not say which CUDA version this machine's driver supports, so which of GitHub's CUDA builds of "
+                             f"llama.cpp {tag} fits is not clear. Nothing was changed.")
+        fit = [(n, m) for n, m in hits if m.group(1) and _ver(m.group(1)) <= drv]
+        if not fit:
+            raise ValueError(f"GitHub has no {want} for CUDA {drv[0]}.{drv[1]} or older (what this machine's driver supports) for llama.cpp "
+                             f"{tag}, so this machine ({where}) cannot take it. Nothing was changed.")
+        n, m = max(fit, key=lambda x: _ver(x[1].group(1)))
+        rt = [x for x in names if re.fullmatch(rf"cudart-llama-(?:{tag}-)?bin-{osn}-cuda-{re.escape(m.group(1))}-{arch}\.{ext}", x)]
+        return [names[n]] + [names[x] for x in rt[:1]]
+    if not hits:
+        raise ValueError(f"GitHub has no {want} for llama.cpp {tag}, so this machine ({where}) cannot take it. Nothing was changed.")
+    if len(hits) > 1:
+        raise ValueError(f"GitHub has several archives that could fit this machine for llama.cpp {tag} "
+                         f"({', '.join(sorted(n for n, _ in hits))}), and which one is right is not clear. Nothing was changed.")
+    return [names[hits[0][0]]]
+
+
+def _ghcr(tag, head=False):
+    """llama.cpp's image repository: the manifest of this tag (server-vulkan-b13119), or with head only whether it is
+    there. A tag that is not there: None (head: False)."""
+    with urllib.request.urlopen("https://ghcr.io/token?scope=repository:ggml-org/llama.cpp:pull", timeout=30) as r:
+        tok = json.load(r)["token"]
+    req = urllib.request.Request(f"https://ghcr.io/v2/ggml-org/llama.cpp/manifests/{tag}", method="HEAD" if head else "GET", headers={
+        "Authorization": "Bearer " + tok, "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution."
+        "manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return True if head else json.loads(r.read(4 * MIB))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False if head else None
+        raise
+
+
+def _newest_image(info):
+    """The build of llama.cpp's newest image for this backend: its moving tag (server-vulkan) says which build it is
+    (org.opencontainers.image.version), and that build's own tag must be there. -> "b13119". Raises ValueError."""
+    moving = _image(info, "x").split(":", 1)[1][:-2]
+    m = _ghcr(moving)
+    if m is None:
+        raise ValueError(f"llama.cpp has no {moving} image")
+    tag = str((m.get("annotations") or {}).get("org.opencontainers.image.version") or "")
+    if not BUILD.fullmatch(tag):
+        raise ValueError(f"the {moving} image does not say which build it is")
+    if not _ghcr(_image(info, tag).split(":", 1)[1], head=True):
+        raise ValueError(f"the {moving} image is build {tag}, but there is no {_image(info, tag).split(':', 1)[1]} image")
+    return tag
+
+
+def _image(info, tag):
+    return f"{GHCR}:server{'-' + info['flavor'] if info.get('flavor') else ''}-{tag}"
+
+
+def llama_check(c, force=False):
+    """Find the newest llama.cpp build this machine can take: one with an archive for it (a program), or the newest
+    image for its backend (a container; images are not made for every build, and not for the same ones as the archives). At most every 10 minutes when
+    asked, else every 6 hours. A failed check keeps what the last good one found."""
+    ch = llama["check"]
+    if time.time() - ch.get("at", 0) < (600 if force else 6 * 3600) or ch.get("running"):
+        return
+    ch["running"] = True
+    try:
+        info = llama_info(c)
+        if info["error"]:
+            raise ValueError(info["error"])
+        found = ""
+        if info["kind"] == "container":
+            found = _newest_image(info)
+        else:
+            for rel in [r for r in _gh("?per_page=30") if BUILD.fullmatch(str(r.get("tag_name") or ""))]:
+                try:
+                    _pick(rel.get("assets") or [], rel["tag_name"], info)
+                    found = rel["tag_name"]
+                    break
+                except ValueError:
+                    continue
+        ch.update(newest=found, error="" if found else "none of llama.cpp's last 30 builds has one for this machine")
+    except Exception as e:
+        ch["error"] = f"{type(e).__name__}: {str(e)[:150]}"
+    finally:
+        ch.update(at=time.time(), running=False)
+
+
+def llama_status(c):
+    info = llama_info(c)
+    if time.time() - llama["check"].get("at", 0) > 6 * 3600 and not llama["check"].get("running"):
+        threading.Thread(target=llama_check, args=(c,), daemon=True).start()
+    ch, k = llama["check"], c.get("container") or {}
+    newest = ch.get("newest", "")
+    prev = k.get("image_prev") if k else c.get("llama_prev")
+    return {"kind": info["kind"], "build": info["build"], "backend": NICE_BK.get(info["backend"], info["backend"]), "error": info["error"],
+            "newest": newest, "newest_error": ch.get("error", ""), "checked": ch.get("at", 0),
+            "available": bool(newest and not info["error"] and (not info["build"] or _num(newest) > _num(info["build"]))),
+            "previous": (c.get("llama_prev_build") or "an earlier build") if prev else "",
+            "busy": llama["busy"], "step": llama["step"], "result": llama["result"]}
+
+
+def _get(url, dest, want, size):
+    """Download url to dest and check its sha256 against GitHub's ("sha256:..."). Raises ValueError."""
+    if shutil.disk_usage(dest.parent).free < size * 4:   # the archive and what it unpacks to
+        raise ValueError(f"not enough free disk space for {dest.name} ({size // MIB:,} MiB, about four times that with it unpacked)")
+    h = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        while True:
+            buf = r.read(CHUNK)
+            if not buf:
+                break
+            h.update(buf)
+            f.write(buf)
+    if not want.startswith("sha256:"):
+        raise ValueError(f"GitHub lists no checksum for {dest.name}, so it cannot be checked. Nothing was changed.")
+    if h.hexdigest() != want.split(":", 1)[1]:
+        raise ValueError(f"The download of {dest.name} does not match the checksum GitHub lists for it. Nothing was changed.")
+
+
+def _inside(root, name):
+    p = os.path.normpath(os.path.join(str(root), name))
+    if os.path.isabs(name) or not (p == str(root) or p.startswith(str(root) + os.sep)):
+        raise ValueError(f"the archive holds {name}, which would land outside its folder. Nothing was changed.")
+
+
+def _unpack(arc, dest):
+    import tarfile
+    import zipfile
+    dest.mkdir(parents=True, exist_ok=True)
+    if arc.name.endswith(".zip"):
+        with zipfile.ZipFile(arc) as z:
+            for n in z.namelist():
+                _inside(dest, n)
+            z.extractall(dest)
+        return
+    with tarfile.open(arc, "r:gz") as t:
+        ms = t.getmembers()
+        for m in ms:
+            _inside(dest, m.name)
+            if m.issym():
+                _inside(dest, os.path.join(os.path.dirname(m.name), m.linkname))
+            elif m.islnk():
+                _inside(dest, m.linkname)
+            elif not (m.isfile() or m.isdir()):
+                raise ValueError(f"the archive holds {m.name}, which is not a file, folder or link. Nothing was changed.")
+        if hasattr(tarfile, "tar_filter"):
+            t.extractall(dest, members=ms, filter="tar")
+        else:
+            t.extractall(dest, members=ms)
+
+
+def _fetch(tag, info):
+    """Download, check and unpack this build into BUILDS/<tag>. -> the new llama-server's path. Raises ValueError."""
+    rel = _gh("/tags/" + tag)
+    picks = _pick(rel.get("assets") or [], tag, info)
+    BUILDS.mkdir(exist_ok=True)
+    part = BUILDS / (tag + ".part")
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir()
+    try:
+        for a in picks:
+            arc = part / a["name"]
+            llama["step"] = f"downloading {a['name']}"
+            _get(a["browser_download_url"], arc, str(a.get("digest") or ""), int(a.get("size") or 0))
+            llama["step"] = f"unpacking {a['name']}"
+            _unpack(arc, part / ("rt" if a["name"].startswith("cudart") else "main"))
+            arc.unlink()
+        exe = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+        found = [p for p in (part / "main").rglob(exe) if p.is_file()]
+        if len(found) != 1:
+            raise ValueError(f"the archive holds {len(found)} {exe} programs, not one. Nothing was changed.")
+        rt = part / "rt"
+        if rt.is_dir():   # the CUDA runtime goes next to llama-server
+            for f in rt.rglob("*"):
+                if (f.is_file() or f.is_symlink()) and not (found[0].parent / f.name).exists():
+                    os.replace(f, found[0].parent / f.name)
+            shutil.rmtree(rt)
+        if sys.platform != "win32":
+            os.chmod(found[0], found[0].stat().st_mode | 0o755)
+        llama["step"] = "checking that it runs here"
+        try:
+            r = _run([str(found[0]), "--version"], 60)
+            ok = r.returncode == 0 and _build_of(r.stdout + r.stderr)
+            said = (r.stdout + r.stderr).strip().splitlines()[-3:]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            ok, said = False, [f"{type(e).__name__}: {e}"]
+        if not ok:
+            raise ValueError(f"The new llama-server does not run on this machine: {' | '.join(said)[-300:] or 'it said nothing'}. Nothing was changed.")
+        final = BUILDS / tag
+        if final.exists():
+            shutil.rmtree(final)
+        os.replace(part, final)
+        return final / found[0].relative_to(part)
+    except Exception:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+
+
+def _pull(tag, info, k):
+    """Pull this build's llama.cpp image and check that it runs. -> the image name. Raises ValueError."""
+    img = _image(info, tag)
+    llama["step"] = f"pulling {img}"
+    r = _run([k["engine"], "pull", img], 3600)
+    if r.returncode:
+        raise ValueError(f"{k['engine']} pull {img} failed: {(r.stderr or r.stdout).strip()[-250:]}. Nothing was changed.")
+    llama["step"] = "checking that it runs here"
+    r = _run([k["engine"], "run", "--rm", img, "--version"], 300)
+    if r.returncode or not _build_of(r.stdout + r.stderr):
+        said = " | ".join((r.stdout + r.stderr).strip().splitlines()[-3:])
+        raise ValueError(f"The new llama-server does not run on this machine: {said[-300:] or 'it said nothing'}. Nothing was changed.")
+    return img
+
+
+def _switch(new, new_build):
+    """Use the new program or image (the one in use is kept for Put back), and restart llama-server with it if it ran.
+    -> the result for the agent."""
+    with state["lock"]:
+        c = load()
+        k = c.get("container")
+        old_build = llama_info(c)["build"]
+        if k:
+            k["image_prev"], k["image"] = k["image"], new
+        else:
+            c["llama_prev"], c["llama"] = c.get("llama"), str(new)
+        c["llama_prev_build"] = old_build
+        was = bool(c.get("settings")) and not c.get("stopped") and running(c)
+        res = {"build": new_build, "previous": old_build or "an earlier build", "loaded": False, "ok": True}
+        if was:
+            llama["step"] = f"restarting llama-server with {new_build}"
+            _stop(c)
+        save(c)
+        state["help"] = None   # its options may differ
+        llama["info"] = {}
+        if not was:
+            return res
+        state["applying"] = True
+        try:
+            _launch(c, c["settings"])
+        except RuntimeError as e:
+            state["applying"] = False
+            c["stopped"] = True
+            save(c)
+            return dict(res, ok=False, model=c["settings"].get("model_file"), log=_tail(c) + [str(e)])
+    llama["step"] = f"loading {c['settings'].get('model_file')}"
+    try:
+        ok = _wait_ready(c)
+    finally:
+        state["applying"] = False
+    if ok or load().get("stopped"):
+        return dict(res, loaded=ok)
+    with state["lock"]:
+        c = load()
+        c["stopped"] = True
+        save(c)
+    return dict(res, ok=False, model=c["settings"].get("model_file"), log=_tail(c))
+
+
+def _llama_job(what, tag=""):
+    try:
+        c = load()
+        if what == "update":
+            info = llama_info(c)
+            if info["error"]:
+                raise ValueError(info["error"] + " Nothing was changed.")
+            new = _pull(tag, info, c["container"]) if c.get("container") else _fetch(tag, info)
+            res = _switch(new, tag)
+        else:
+            res = _switch(c["container"]["image_prev"] if c.get("container") else c["llama_prev"], c.get("llama_prev_build") or "an earlier build")
+        res["what"] = what
+    except Exception as e:   # before the switch (_switch itself does not raise them): nothing was changed
+        why = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {str(e)[:200]}"
+        res = {"ok": False, "what": what, "build": tag, "error": why if why.endswith("Nothing was changed.") else why.rstrip(".") + ". Nothing was changed."}
+    res["id"] = time.time()
+    _note(f"llama.cpp {what}: " + (res.get("error") or f"{res['build']} is in use" + ("" if res["ok"] else f"; llama-server stopped while loading {res.get('model')}")))
+    llama.update(result=res, busy=False, step="")
+
+
+def llama_start(what, tag=""):
+    """Start an update to this build, or Put back, in the background. Raises ValueError for a request that is refused."""
+    c = load()
+    if what == "update":
+        if not BUILD.fullmatch(tag):
+            raise ValueError(f'that is not a llama.cpp build name (like b13132): "{tag[:40]}"')
+        if llama_info(c)["build"] == tag:
+            raise ValueError(f"llama.cpp {tag} is already in use on this machine. Nothing was changed.")
+    elif not ((c.get("container") or {}).get("image_prev") if c.get("container") else c.get("llama_prev")):
+        raise ValueError("No previous llama.cpp is kept on this machine.")
+    with state["lock"]:
+        if llama["busy"]:
+            raise ValueError("An update is already running on this machine.")
+        llama.update(busy=True, step="starting")
+    threading.Thread(target=_llama_job, args=(what, tag), daemon=True).start()
+
+
 def status():
     c = load()
     return {"version": version(c), "running": running(c), "health": health(c), "settings": c.get("settings"), "stopped": bool(c.get("stopped")),
             "models": models(c), "flags": flags_supported(c), "llama_port": c["llama_port"],
             "container": (c.get("container") or {}).get("name"), "log": _tail(c, 6), "downloads": downloads(c),
-            "ram": ram(), "gpus": gpus(), "cache_mib": _cache_mib(note=False) if "--cache-ram" in flags_supported(c) else None}
+            "ram": ram(), "gpus": gpus(), "cache_mib": _cache_mib(note=False) if "--cache-ram" in flags_supported(c) else None,
+            "llama": llama_status(c)}
 
 
 class H(BaseHTTPRequestHandler):
@@ -713,6 +1148,15 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, apply(body))
             if self.path == "/update":
                 return self._send(200, update(body))
+            if self.path == "/llama/check":   # waits for the check (at most every 10 minutes)
+                llama_check(load(), force=True)
+                return self._send(200, {"ok": True})
+            if self.path == "/llama/update":
+                llama_start("update", str(body.get("tag", "")))
+                return self._send(200, {"ok": True})
+            if self.path == "/llama/previous":
+                llama_start("previous")
+                return self._send(200, {"ok": True})
             c = load()
             if self.path == "/download":
                 try:

@@ -5,7 +5,7 @@
 #   memory-agent-llama --previous   put back the build from before the last switch (the current one is kept in its place)
 # The new llama-server is built beside the current one and swapped in only if the build works, so a failed build changes
 # nothing. The current one is kept as llama-server.prev, and the release each was built from in /etc/memory-agent/llama-release
-# (and llama-release.prev). The model servers that are running restart afterwards. The external servers keep their own llama.cpp.
+# (and llama-release.prev). The model servers that are running restart afterwards. The external servers are updated by their own runners.
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

@@ -58,11 +58,16 @@ def check_one(p, mine, commit, prev):
     sid, name = p["id"], p["name"]
     rec = {"commit": commit, "want": mine, "at": time.time()}
     try:
-        v = remote.server_runner(sid, "GET", "/status", timeout=10).get("version")
+        st = remote.server_runner(sid, "GET", "/status", timeout=10)
+        v = st.get("version")
     except ValueError:
         if prev.get("state") == "current" and prev.get("want") == mine:
             return prev   # nothing to send it; it was up to date when last seen
         return dict(rec, state="waiting")
+    try:
+        llama_result(p, st.get("llama") or {})
+    except Exception as e:
+        agent.log(f"runner on {name}: reading its llama.cpp update failed ({type(e).__name__}: {str(e)[:150]})")
     if not isinstance(v, dict) or not v.get("sha256"):
         return dict(rec, state="old")
     if v["sha256"] == mine:
@@ -86,6 +91,46 @@ def check_one(p, mine, commit, prev):
     if prev.get("state") != "failed" or prev.get("error") != why:   # a download retried each minute is logged once
         agent.log(f"runner on {name}: update failed: {why}")
     return dict(rec, state="failed", error=why, kind=r.get("kind", ""), started=v.get("started"))
+
+
+SEEN = agent.STATE / "llama_update_seen.json"   # {server id: the id of the runner's last llama.cpp result already logged}
+
+
+def llama_result(p, ll):
+    """A llama.cpp update or Put back the runner finished since the last look: logged once, and a model on that server
+    that could not load with it gets the red line on its card (cleared when it loaded)."""
+    res = ll.get("result")
+    if not isinstance(res, dict) or not res.get("id"):
+        return
+    try:
+        seen = json.loads(SEEN.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    if seen.get(p["id"]) == res["id"]:
+        return
+    import applier
+    name = p["name"]
+    if res.get("error"):
+        agent.log(f"runner on {name}: llama.cpp update failed: {res['error']}")
+    else:
+        agent.log(f"runner on {name}: llama.cpp " + (f"updated from {res.get('previous')} to {res.get('build')}" if res.get("what") == "update"
+                                                       else f"{res.get('build')} put back"))
+        models = [m for m, r in ((m, settings.load()[m].get("remote") or {}) for m in remote.PORT)
+                  if r.get("enabled") and r.get("server") == p["id"]]
+        if not res.get("ok"):
+            said = " | ".join(str(l)[-200:] for l in (res.get("log") or [])[-3:] if str(l).strip())
+            text = (f"llama.cpp {res.get('build')} is in use, but llama-server stopped while loading {res.get('model')}. Put back "
+                    f"{res.get('previous')} on the Servers card to go back." + (f" llama-server said: {said}" if said else ""))
+            agent.log(f"runner on {name}: llama.cpp update failed: {text}")
+            for m in models:
+                applier.set_failed(m, text)
+        elif res.get("loaded"):
+            for m in models:
+                applier.set_failed(m, "")
+    seen[p["id"]] = res["id"]
+    tmp = SEEN.with_suffix(".tmp")
+    tmp.write_text(json.dumps(seen))
+    os.replace(tmp, SEEN)
 
 
 def check_all():
