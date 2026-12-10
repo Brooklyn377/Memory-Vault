@@ -567,16 +567,65 @@ def _outside(gaps, fenced):
             "the JSON. " + " ".join(said) + " Remove that text and send the JSON alone.")
 
 
-def _read_reply(text, finals=("answer",), whole=False, passed="shown to the person"):
+KINDS = {"number": "a number", "bool": "true or false", "list": 'a list like ["…"]', "object": "an object like {…}"}
+
+
+def _arg_types(usage):
+    """Each argument's type, from the tool's usage line: "start":<line> is a number, "move":true true or false,
+    "hosts":[...] a list, "x":{...} an object, anything in quotes text."""
+    return {k: {"<": "number", "t": "bool", "f": "bool", "[": "list", "{": "object"}.get(c, "text")
+            for k, c in re.findall(r'"(\w+)":\s*(.)', usage or "")}
+
+
+def _qwen(s, usage):
+    """A reply with tool calls in Qwen's own form (agent.qwen_calls) -> the same reply with each call written as JSON,
+    so it is checked like any other reply; ("problem", message) for one that cannot be read; or None when it has none."""
+    def form(name):
+        return '{"tool":"%s","args":%s}' % (name, usage[name]) if name in usage else '{"tool":"%s","args":{...}}' % name
+    try:
+        found = agent.qwen_calls(s)
+    except agent.QwenCallError as e:
+        return "problem", (H + f"your reply was not run: {e}" + (f": {_quote(e.quote)}" if e.quote else "") +
+                           f". Send the call as JSON: {form(e.tool)}.")
+    if found is None:
+        return None
+    calls, gaps = found
+    out = gaps[0]
+    for (name, params), gap in zip(calls, gaps[1:]):
+        types, args = _arg_types(usage.get(name)), {}
+        for key, v in params:
+            t = types.get(key, "text")
+            if t != "text":
+                try:
+                    val = json.loads(v)
+                except ValueError:
+                    val = None
+                ok = {"number": isinstance(val, (int, float)) and not isinstance(val, bool), "bool": isinstance(val, bool),
+                      "list": isinstance(val, list), "object": isinstance(val, dict)}[t]
+                if not ok:
+                    return "problem", (H + f"your reply was not run: its <parameter={key}> must be {KINDS[t]}, and {_quote(v)} is not. "
+                                       f"Send the call as JSON: {form(name)}.")
+                v = val
+            args[key] = v
+        out += json.dumps({"tool": name, "args": args}, ensure_ascii=False) + gap
+    return out
+
+
+def _read_reply(text, finals=("answer",), whole=False, passed="shown to the person", usage=None):
     """A reply is accepted only when, with its <think> blocks taken out, it is nothing but JSON: one answer, or ONE tool call.
     Nothing is ever dropped: anything else goes back to the model with exactly what is wrong.
-    finals: the keys that make an object a final reply (the Helper also has "not_found"). whole: return the final reply's
+    finals: the keys that make an object a final reply (the Helper also has "not_found"). usage: the tools' usage lines,
+    for the types of arguments of a call in Qwen's own form (the Helper's tools are its own: helper.HUSAGE). whole: return the final reply's
     whole object, which the caller checks itself (the Helper's answer carries its quotes). passed: what did not happen to
     a broken answer, in its message ("passed on" for the Helper, whose answers go to the Assistant).
     -> (kind, value): ("tool", call), ("answer", text or object), or ("problem", what to tell the model)."""
     def final(o):
         return "tool" in o or any(k in o for k in finals)
     s = agent.unwrap(text)   # a code fence or <tool_call> tags around the whole reply are taken off
+    q = _qwen(s, USAGE if usage is None else usage)   # calls in Qwen's own form are read as the same calls in JSON
+    if isinstance(q, tuple):
+        return q
+    s = s if q is None else q
     dec, objs, spans, i = json.JSONDecoder(), [], [], 0
     while True:   # every JSON value that starts at an object or a list, and where each sits
         m = re.search(r"[{\[]", s[i:])

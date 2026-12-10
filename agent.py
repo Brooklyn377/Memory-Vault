@@ -63,12 +63,13 @@ def unwrap(text):
     also without their partner (chat templates often eat one), in any nesting. Nothing else is touched: text beside the
     JSON stays, to be checked and sent back."""
     s = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL).strip()
+    tags = [t for t in WRAPS if t not in ("function", "parameter")] if QWEN.search(s) else WRAPS   # Qwen's own form keeps its tags (qwen_calls)
     while True:
         was = s
         m = re.fullmatch(r"```[A-Za-z]*[ \t]*\n?(.*?)\s*```", s, flags=re.DOTALL)
         if m and "```" not in m.group(1):
             s = m.group(1).strip()
-        for tag in WRAPS:
+        for tag in tags:
             if s.startswith(f"<{tag}>"):
                 s = s[len(tag) + 2:].strip()
             if s.endswith(f"</{tag}>"):
@@ -78,6 +79,63 @@ def unwrap(text):
 
 
 WRAPS = ("tool_call", "function", "parameter", "invoke", "result")   # tags models add around their JSON, from other tool-call formats
+QWEN = re.compile(r"<function=([^>\s]*)>")   # Qwen's own tool-call form: <function=run><parameter=command>...</parameter></function>
+
+
+class QwenCallError(ValueError):
+    """A tool call in Qwen's own form that cannot be read: str() says what is wrong, tool is its tool name, quote a piece
+    of the reply to show (or "")."""
+    def __init__(self, what, tool, quote=""):
+        super().__init__(what)
+        self.tool, self.quote = tool, quote
+
+
+def qwen_calls(s):
+    """The tool calls in s written in Qwen's own form, <function=NAME><parameter=KEY>value</parameter>...</function>, as
+    Qwen's chat template writes them. -> None when s has none; else (calls, gaps): calls [(name, [(key, value), ...])],
+    gaps the text before, between and after them (with <tool_call> tags left there taken out), which the caller checks
+    like the text around JSON. A value loses exactly one line break at its start and one at its end, as Qwen's own parser
+    does; nothing else is changed. Raises QwenCallError for markup that cannot be read."""
+    if not QWEN.search(s):
+        return None
+    calls, gaps, i = [], [], 0
+    while True:
+        m = QWEN.search(s, i)
+        if not m:
+            gaps.append(s[i:])
+            break
+        gaps.append(s[i:m.start()])
+        name = m.group(1)
+        end = s.find("</function>", m.end())
+        body = s[m.end():end if end >= 0 else len(s)]
+        params, j = [], 0
+        while True:
+            k = body.find("<parameter=", j)
+            between = body[j:] if k < 0 else body[j:k]
+            if between.strip():
+                raise QwenCallError(f"it has text inside <function={name}> that is not in a <parameter=…>", name, between.strip())
+            if k < 0:
+                break
+            pm = re.match(r"<parameter=([^>\s]*)>", body[k:])
+            if not pm:
+                raise QwenCallError(f"it has text inside <function={name}> that is not in a <parameter=…>", name, body[k:].strip())
+            key, start = pm.group(1), k + pm.end()
+            close, nxt = body.find("</parameter>", start), body.find("<parameter=", start)
+            if close < 0 or 0 <= nxt < close:
+                raise QwenCallError(f"its <parameter={key}> has no </parameter>", name)
+            if any(key == x for x, _ in params):
+                raise QwenCallError(f"it gives <parameter={key}> twice", name)
+            v = body[start:close]
+            v = v[1:] if v.startswith("\n") else v
+            v = v[:-1] if v.endswith("\n") else v
+            params.append((key, v))
+            j = close + len("</parameter>")
+        if end < 0:
+            raise QwenCallError(f"its <function={name}> has no </function>", name)
+        calls.append((name, params))
+        i = end + len("</function>")
+    gaps = [re.sub(r"</?tool_call>", "", g) for g in gaps]
+    return calls, gaps
 
 
 def parse_json(text):

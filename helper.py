@@ -954,7 +954,7 @@ def _reply(job, text, plain, back, last_fail):
     if not plain:
         return (h + 'your last reply was empty, so nothing ran. Reply with one tool call {"tool":"<name>","args":{...}} or '
                 'with {"answer":"<your reply>"}.'), True
-    kind, value = ui_chat._read_reply(plain, finals=("answer", "not_found"), whole=True, passed="passed on")
+    kind, value = ui_chat._read_reply(plain, finals=("answer", "not_found"), whole=True, passed="passed on", usage=HUSAGE)
     if kind == "problem":
         return value, True
     if kind == "answer":
