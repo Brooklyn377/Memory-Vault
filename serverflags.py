@@ -9,6 +9,10 @@ NAME = re.compile(r"[\w.\-]+\.gguf")
 KV = ["f16", "q8_0", "q5_1", "q4_0"]
 SPEC = [
     {"key": "gpu_layers", "flag": "--n-gpu-layers", "kind": "int", "lo": 0, "hi": 999, "label": "GPU layers (999 = all; blank: llama-server's default)"},
+    # Each GPU's share of the model, in llama-server's GPU order. Kept with commas; passed with slashes (llama.cpp takes
+    # both), because a model runner passes on only plain values.
+    {"key": "tensor_split", "flag": "--tensor-split", "kind": "split",
+     "label": "GPU split (each GPU's share of the model, in that server's GPU order, like 14,8,8; blank: llama.cpp decides)"},
     {"key": "threads_batch", "flag": "--threads-batch", "kind": "int", "lo": 1, "hi": 64, "label": "Prompt-reading threads (blank = same as threads)"},
     {"key": "batch_size", "flag": "--batch-size", "kind": "int", "lo": 32, "hi": 8192, "min": 1, "label": "Batch size (default 2048)"},
     {"key": "ubatch_size", "flag": "--ubatch-size", "kind": "int", "lo": 32, "hi": 4096, "min": 1, "label": "Micro-batch size (default 512)"},
@@ -64,6 +68,8 @@ def runner_flags(s, sup):
             v = sp["default"]
         if v is None or v is False or v == "":
             continue
+        if sp["kind"] == "split":
+            v = str(v).replace(",", "/")   # the runner passes on only plain values; llama.cpp takes / as well as ,
         out[sp["flag"]] = ("auto" if sp["key"] == "vision" else True) if sp["kind"] == "bool" else v   # vision: the runner finds the file
     return out
 
@@ -90,6 +96,15 @@ def check(flags, model_file="", old=None, warn=None, sup=None, models=None):
             if str(v) not in s["choices"]:
                 raise ValueError(f"{s['label']}: pick one of " + ", ".join(s["choices"]))
             out[k] = str(v)
+        elif kind == "split":
+            parts = [x.strip() for x in str(v).split(",")]
+            try:
+                nums = [float(x) for x in parts] if all(re.fullmatch(r"\d+(?:\.\d+)?|\.\d+", x) for x in parts) else []
+            except ValueError:
+                nums = []
+            if not nums or len(nums) > 16 or not any(n > 0 for n in nums):
+                raise ValueError(f'GPU split: write one number per GPU, separated by commas, like 14,8,8; "{str(v).strip()}" is not that.')
+            out[k] = ",".join(parts)
         elif kind == "model":
             name = str(v)
             if not NAME.fullmatch(name) or not (name in models if models is not None else (MODELS / name).is_file()):
@@ -152,6 +167,8 @@ def build(s):
             parts.append(sp["flag"])
         elif sp["kind"] == "model":
             parts += [sp["flag"], f"/opt/models/{v}"]
+        elif sp["kind"] == "split":
+            parts += [sp["flag"], str(v).replace(",", "/")]
         else:
             parts += [sp["flag"], str(v)]
     if cpu_only and "--device" in supported():

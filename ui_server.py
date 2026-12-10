@@ -397,6 +397,7 @@ function mk(m,s,models,maxT){
   let inp;
   if(f.kind==="bool"){inp=h("input",{type:"checkbox"});inp.checked=!!(s.flags&&s.flags[f.key])}
   else if(f.kind==="choice"||f.kind==="model"){inp=h("select",{},h("option",{value:""},"default"),...(f.kind==="model"?models:f.choices).map(function(o){return h("option",{value:o},o)}));inp.value=(s.flags&&s.flags[f.key])||""}
+  else if(f.kind==="split"){inp=h("input",{type:"text",placeholder:"default",inputmode:"decimal"});inp.value=(s.flags&&s.flags[f.key])||""}
   else{inp=h("input",{type:"number",step:f.step||"1",placeholder:"default"});inp.value=(s.flags&&s.flags[f.key]!=null)?s.flags[f.key]:""}
   inp.disabled=!f.ok;e.fx[f.key]=inp;
   const row=fld(f.label+(f.ok?"":" (not in this llama.cpp build)"),inp);
