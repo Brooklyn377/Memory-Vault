@@ -239,7 +239,7 @@ input,select{background:var(--bg);color:var(--ink);border:1px solid var(--line);
 .fld label{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
 .fld input[type=checkbox]{flex:none}
 .fld select{flex:1;min-width:0;max-width:100%}
-.fld input[type=text],.fld input[type=password]{flex:1;min-width:0}
+.fld input[type=text],.fld input[type=password]{flex:1;min-width:160px}   /* never squeezed to nothing beside a long label on a phone */
 #ac input{display:block;width:100%;margin:0 0 12px}
 #ac button{display:block;margin-top:4px}
 </style>
