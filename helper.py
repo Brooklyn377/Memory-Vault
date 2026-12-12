@@ -8,8 +8,7 @@ It does two things.
   them. A job's answer must quote, and every quote is checked against the file; or it says it found nothing, and the
   code lists what it searched from its own calls. There is no limit on a job's calls: it runs until it answers or its
   context fills. Results reach the Assistant with its next HANDLER message (collect), or through helper_wait.
-- The chat memory. After each of the Assistant's tool calls it writes a short entry on what the call did (recent
-  progress), and after each answer it writes that message into the chat's summary (chatmemory.fold_with_helper).
+- The chat memory. After each answer it writes that message into the chat's summary (chatmemory.fold_with_helper).
 
 When the Helper is off, has no server, or its server does not answer, nothing here runs: the Assistant is told so and
 the chat memory works as before."""
@@ -63,17 +62,10 @@ JOB_SYS = (
     'a quote. If you could not find it, reply with {"not_found":"<what you looked for, and what you found instead, if '
     'anything>"}. Never guess.')
 
-PROGRESS_SYS = (
-    "You keep track of what the Assistant is doing while it works on the person's message. You get the person's message, "
-    "the progress so far, and the Assistant's newest tool call with its result. Write a short entry, at most {CALL_CHARS} "
-    "characters, saying what this call did and what came of it, for the Assistant to read later: the file and line "
-    "numbers, what was found or changed, or the error. Keep exact names, paths, numbers and commands. Reply with ONLY "
-    'JSON: {"entry":"<label>: <what it did and what came of it>"}, where <label> is exactly: {LABEL}')
-
 MEMORY_SYS = (
     "You keep the memory of one chat between a person and their assistant, another model called the Assistant. You get THE "
-    "MEMORY SO FAR (it may be empty) and the NEWEST MESSAGE of the chat: what the person wrote, what the Assistant did (its "
-    "tool calls, and the progress lines written while it worked) and its reply. Write the new memory: everything in the "
+    "MEMORY SO FAR (it may be empty) and the NEWEST MESSAGE of the chat: what the person wrote, what the Assistant did (a list "
+    "of its tool calls) and its reply. Write the new memory: everything in the "
     "memory so far that still matters, plus what this message adds. Keep exact names, file paths, commands, addresses, "
     "numbers, decisions and corrections. Where the person corrected something, keep only the corrected version. Leave out "
     "filler and the way things were said. Use at most {SUMMARY_WORDS} words in all. Reply with ONLY JSON: "
@@ -221,16 +213,15 @@ def summary_tokens():
     return int(_tune("assistant.summary_words") * 1.4)
 
 
-def reserve(kind):
-    """Tokens kept free in a slot for the reply: what it can need, never more than its max tokens. A memory reply is a
-    whole summary; a progress reply is one entry. A model that thinks first may use all of Memory max tokens, so then
-    all of it is kept free (otherwise the slot runs out while it thinks, and the reply stops short)."""
+def reserve():
+    """Tokens kept free in a slot for the reply: a whole summary, never more than Memory max tokens. A model that thinks
+    first may use all of Memory max tokens, so then all of it is kept free (otherwise the slot runs out while it thinks,
+    and the reply stops short)."""
     import settings
     cap = int(settings.get(MODEL)["max_tokens"]["memory"])
     if thinks():
         return cap
-    need = summary_tokens() + 500 if kind == "memory" else tokens(_calls()) + 500
-    return min(cap, need)
+    return min(cap, summary_tokens() + 500)
 
 
 def _tune(key):
@@ -378,9 +369,9 @@ def collect(mid):
         return out
 
 
-# ---------- the Helper's slots: one pool for jobs, progress entries and summaries, first come, first served ----------
+# ---------- the Helper's slots: one pool for jobs and summaries, first come, first served ----------
 # A job holds its slot while it works (also while one of its tools runs), and gives it up while an edit waits for the
-# Assistant. A progress entry or a summary holds one for each call. So the Helper is never sent more than it can run.
+# Assistant. A summary holds one for each call. So the Helper is never sent more than it can run.
 POOL = {"busy": {"job": 0, "memory": 0}, "line": []}   # line: the callers waiting for a slot, oldest first
 
 
@@ -416,7 +407,7 @@ def unfence(text):
 
 
 def memory_call(system, msgs, label, fill=None):
-    """One chat-memory call (a progress entry or a summary) in a slot of its own. Ends (thinklog.Aborted) when the Helper
+    """One chat-memory call (a summary, or part of one) in a slot of its own. Ends (thinklog.Aborted) when the Helper
     is turned off or its server is switched, also while it waits for a slot."""
     import thinklog
 
@@ -1019,157 +1010,6 @@ def _propose(job, e, diff):
         said = job.decision
     _take_slot(job)
     return _h() + said
-
-
-# ---------- recent progress (after each of the Assistant's tool calls) ----------
-_PEND = {}                      # (chat id, message id) -> progress entries still being written
-_PEND_LOCK = threading.Condition()
-
-
-def _target(name, a):
-    """What a call was about, for its label: #7 view git/Memory-Vault/ui_chat.py."""
-    a = a if isinstance(a, dict) else {}
-    if name == "search":
-        t = f'"{a.get("text", "")}" in {a.get("where") or "all"}'
-    elif name == "grep":
-        t = f'"{a.get("pattern", "")}" in {a.get("path", "")}'
-    elif name == "web_search":
-        t = f'"{a.get("query") or a.get("text") or ""}"'
-    elif name == "web_open":
-        t = str(a.get("url", ""))
-    elif name in ("run", "status"):
-        t = str(a.get("repo", ""))
-    elif name == "propose":
-        p = a.get("paths") or a.get("path") or []
-        t = ", ".join(map(str, p)) if isinstance(p, list) else str(p)
-    elif name in ("copy", "rename", "move_note"):
-        t = str(a.get("from", ""))
-    elif name == "chats":
-        t = str(a.get("id", ""))
-    elif name in ("helper_cancel", "helper_approve", "helper_reject"):
-        t = f"job {a.get('job', '')}" + (f" edit {a['edit']}" if "edit" in a else "")
-    else:
-        t = str(a.get("path", ""))
-    t = " ".join(t.split())
-    return t[:120] + ("..." if len(t) > 120 else "")
-
-
-def label(n, name, args):
-    t = _target(name, args)
-    return f"#{n} {name}" + (f" {t}" if t else "")
-
-
-def note_call(m, n, name, args, result, failed):
-    """The Assistant's call number n ran: the Helper writes its progress entry in the background, in a slot of its own,
-    alongside the other entries, jobs and summaries. Entries are saved in call order whatever order they finish in."""
-    if not on():
-        return
-    import ui_chat
-    cid = ui_chat.chat_of(m)
-    item = {"cid": cid, "mid": m["id"], "n": n, "text": m["text"], "label": label(n, name, args),
-            "args": args, "result": str(result), "failed": failed}
-    with _PEND_LOCK:
-        _PEND[(cid, m["id"])] = _PEND.get((cid, m["id"]), 0) + 1
-    threading.Thread(target=_progress_one, args=(item,), daemon=True, name=f"helper-progress-{n}").start()
-
-
-def _progress_one(item):
-    try:
-        _progress(item)
-    except Exception as e:
-        agent.log(f"chat memory: the progress entry for {item['label']} was not written ({type(e).__name__}: {str(e)[:160]})")
-    finally:
-        with _PEND_LOCK:
-            key = (item["cid"], item["mid"])
-            _PEND[key] = _PEND.get(key, 1) - 1
-            if _PEND[key] <= 0:
-                _PEND.pop(key, None)
-            _PEND_LOCK.notify_all()
-
-
-def pending(cid, mid):
-    """Progress entries of this message still being written."""
-    with _PEND_LOCK:
-        return int(_PEND.get((cid, mid)) or 0)
-
-
-def progress_done(cid, mid, wait=None):
-    """Wait until the progress entries of this one message are written (or given up). wait: most seconds, None: no limit."""
-    end = None if wait is None else time.time() + wait
-    with _PEND_LOCK:
-        while _PEND.get((cid, mid)) and (end is None or time.time() < end):
-            _PEND_LOCK.wait(1)
-
-
-def _cut(text, room):
-    """text if it fits in room characters, else its start and a note of how much is shown."""
-    if len(text) <= room:
-        return text
-    room = max(0, room)
-    return text[:room] + f"\n(the result is {len(text):,} characters; the first {room:,} are shown)"
-
-
-def _progress(item):
-    import chatmemory
-    import settings
-    import thinklog
-    h = _h()
-    lab = item["label"]
-    room = (slot_tokens() - reserve("progress") - 300) * 2.2 - len(PROGRESS_SYS) - 400
-    sofar = chatmemory.progress_entries(item["cid"], item["mid"])
-    shown, left = [], room / 3
-    for x in reversed(sofar):   # the newest entries that fit in a third of the room
-        if len(x) + 3 > left:
-            break
-        shown.insert(0, x)
-        left -= len(x) + 3
-    hidden = len(sofar) - len(shown)
-    person = item["text"] if len(item["text"]) <= room / 6 else item["text"][:int(room / 6)] + f"\n(the message is {len(item['text']):,} characters; the first {int(room / 6):,} are shown)"
-    head = (f"PERSON'S MESSAGE:\n{person}\n\nPROGRESS SO FAR:\n"
-            + (f"({hidden} earlier entries are not shown here, to fit)\n" if hidden else "")
-            + ("\n".join(f"- {x}" for x in shown) or "(none yet)")
-            + f"\n\nNEWEST TOOL CALL: {lab}\nARGUMENTS: {json.dumps(item['args'], ensure_ascii=False, default=str)}\n"
-            + f"RESULT ({'it did not work' if item['failed'] else 'it worked'}):\n")
-    if room - len(head) < 200:
-        agent.log(f"chat memory: the progress entry for {lab} was not written: one Helper slot ({slot_tokens():,} tokens) "
-                  "has no room for the call. Raise Context on the Helper's card, or lower its Slots.")
-        return
-    msgs = [{"role": "user", "content": head + _cut(item["result"], int(room - len(head)))}]
-    lim = _calls()
-    while True:
-        try:
-            text = memory_call(PROGRESS_SYS, msgs, "progress", fill={"{LABEL}": lab})
-        except thinklog.Aborted:
-            agent.log(f"chat memory: the progress entry for {lab} was not written: the Helper was turned off or switched")
-            return
-        entry, wrong = _check_entry(text, lab, lim)
-        if entry:
-            chatmemory.add_progress(item["cid"], item["mid"], entry, item["n"])
-            return
-        agent.log(f"chat memory: sent the progress entry for {lab} back: {' '.join(wrong.split())[:160]}")
-        msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": h + wrong}]
-
-
-def _check_entry(text, lab, lim):
-    """-> (the entry, '') or ('', what is wrong with it, for the Helper)."""
-    s = unfence(text)
-    try:
-        d = json.loads(s)
-    except ValueError as e:
-        return "", (f'that entry was not saved, because your reply is not valid JSON ({e}). Reply with ONLY '
-                    f'{{"entry":"{lab}: <what it did and what came of it>"}}.')
-    if not isinstance(d, dict) or set(d) != {"entry"} or not isinstance(d["entry"], str):
-        return "", (f'that entry was not saved, because your reply must be exactly one JSON object with the one key "entry" '
-                    f'holding text: {{"entry":"{lab}: <what it did and what came of it>"}}.')
-    e = d["entry"].strip()
-    if not e.startswith(lab + ": "):
-        return "", (f'that entry was not saved, because it must start with "{lab}: " exactly, and it starts with '
-                    f'"{e[:len(lab) + 2]}". Send it again with the label exactly as given.')
-    if len(e) > lim:
-        return "", f"that entry was not saved, because it is {len(e):,} characters and the limit is {lim}. Say it more briefly."
-    if not e[len(lab) + 2:].strip():
-        return "", f'that entry was not saved, because nothing follows the label. Say what the call did and what came of it.'
-    return e, ""
 
 
 # ---------- the chat memory, after each answer ----------

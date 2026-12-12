@@ -906,7 +906,6 @@ def assistant_answer(m):
             else:
                 result, failed = assistant_tools.run_call(name, args)
             m["work"].append(_did(name, args, result, failed))
-            helper.note_call(m, len(m["work"]), name, args, result, failed)   # the Helper's progress entry, in the background
             _check(m)   # stopped while a tool ran (a sandbox command, or waiting for your answer on its hosts)
             if name in helper.HELPER_TOOLS and not failed:   # its own words: a job started, a result, an edit applied
                 say, last_fail = H + result, None

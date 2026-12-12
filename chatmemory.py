@@ -10,11 +10,10 @@ takes. A message of yours, or turning the Assistant off, ends that.
 Every chat is measured and shrunk on its own. Nothing here ever stops a chat; the size only starts the shrinking.
 Nothing is written to the vault: the whole chat is already in raw/conversations.
 
-With the Helper (helper.py) working, the summary is kept current instead: after each of the Assistant's tool calls the
-Helper writes a short progress entry, and after each answer it writes that message into the summary ("folded"). The
-Assistant's view does not change: the newest messages still come word for word, and past the size the oldest stop being
-sent (they are already in the summary) until "Chats kept word for word" are left. A message stops being sent only once
-it is in the summary. When the Helper cannot work, the Assistant compresses as described above.
+With the Helper (helper.py) working, the summary is kept current instead: after each answer the Helper writes that
+message into the summary ("folded"). The Assistant's view does not change: the newest messages still come word for
+word, and past the size the oldest stop being sent (they are already in the summary) until "Chats kept word for word"
+are left. A message stops being sent only once it is in the summary. When the Helper cannot work, the Assistant compresses as described above.
 
 Before this, each older message had its own short summary, and the oldest of those were moved to raw/chat-summaries.
 A chat that still has such summaries shows them as before until its next compression, which takes them in. Summaries
@@ -29,7 +28,7 @@ from scrub import chat_text
 
 # <chat id>.json: {"memory": the six parts, "upto": the newest message no longer sent word for word, "folded": the newest
 # message the summary covers (the Helper folds each answer in; without it, the same as upto), "fold_part": [message id,
-# parts done] while a big message is folded in parts, "progress": {"msg": message id, "entries": [...]}, "helper_small": true
+# parts done] while a big message is folded in parts, "helper_small": true
 # once the Ask card said one Helper slot is too small for this chat's summary (whether it fits is worked out each time)}
 DIR = agent.STATE / "chat_memory"
 _LOCK = threading.Lock()   # the Helper's threads and the chat watcher write these files at the same time
@@ -117,28 +116,6 @@ def folded(cid, d=None):
     """The newest message this chat's summary covers."""
     d = saved(cid) if d is None else d
     return max(str(d.get("folded") or ""), str(d.get("upto") or ""))
-
-
-# ---------- recent progress ----------
-def progress_entries(cid, mid):
-    p = saved(cid).get("progress") or {}
-    return list(p.get("entries") or []) if p.get("msg") == mid else []
-
-
-def add_progress(cid, mid, entry, n=None):
-    """The Helper's entry for the Assistant's call number n. The first entry of a new reply replaces the last reply's.
-    Entries are written side by side, so they are kept in call order, not in the order they were finished."""
-    def num(e):
-        m = re.match(r"#(\d+)\b", str(e))
-        return int(m.group(1)) if m else 0
-
-    def fn(d):
-        p = d.get("progress") if isinstance(d.get("progress"), dict) else {}
-        if p.get("msg") != mid:
-            p = {"msg": mid, "entries": []}
-        p["entries"] = sorted(list(p.get("entries") or []) + [entry], key=num)
-        d["progress"] = p
-    _update(cid, fn)
 
 
 def forget(cid):
@@ -242,10 +219,6 @@ def turns(m):
     d = saved(cid)
     out, mem = [], d.get("memory")
     text = render(mem) if mem else ""
-    entries = list((d.get("progress") or {}).get("entries") or [])
-    if entries:   # what the Helper wrote while the Assistant worked on its last reply
-        text += ("\n\n" if text else "") + "Recent progress (your tool calls for your last reply, written as you worked):\n" + \
-            "\n".join(f"- {x}" for x in entries)
     if text:
         covers = any(x["id"] <= folded(cid, d) for x in chats if not x.get("summary"))   # the Helper folded shown messages in
         out += [{"role": "user", "content": ("MEMORY OF THIS CHAT SO FAR (it also covers the newest messages, which follow word "
@@ -412,7 +385,7 @@ def _room(cid, d=None):
     (what is left for the message)}."""
     import helper
     d = saved(cid) if d is None else d
-    slot, keep = helper.slot_tokens(), helper.reserve("memory")
+    slot, keep = helper.slot_tokens(), helper.reserve()
     instr = helper.count(helper.MEMORY_SYS) + 150   # and the chat template around the messages
     summ = helper.count("THE MEMORY SO FAR:\n" + (render(d.get("memory") or {}) or "(empty)"))
     return {"slot": slot, "keep": keep, "instr": instr, "summary": summ, "left": slot - keep - instr - summ}
@@ -476,10 +449,8 @@ def _for_helper(x, d):
     if x.get("summary"):
         return f"--- {_when(x)} (only a summary of this message was kept)\n{x['summary']}"
     did = "\n".join(str(w) for w in x.get("work") or []) or "(no tool calls)"
-    p = d.get("progress") or {}
-    notes = "\n".join(p.get("entries") or []) if p.get("msg") == x["id"] else ""
     return (f"--- {_when(x)}\nPERSON:\n{x['text']}{chatfiles.names(x)}\n\nWHAT THE ASSISTANT DID:\n{did}\n\n"
-            f"PROGRESS ENTRIES:\n{notes or '(none)'}\n\nTHE ASSISTANT'S REPLY:\n{x['reply']}")
+            f"THE ASSISTANT'S REPLY:\n{x['reply']}")
 
 
 def _parts(text, size):
@@ -532,13 +503,9 @@ def fold_with_helper(cid):
             return
         if d.get("helper_small"):
             _update(cid, lambda d: d.pop("helper_small", None))
-        waiting = helper.pending(cid, x["id"])
-        wait = ("" if not waiting else f" (waiting for {waiting} progress entr{'ies' if waiting != 1 else 'y'} of "
-                + ("the newest message)" if x is todo[-1] else f"message {x['id']})"))
-        if first or waiting:
-            agent.log(f"chat memory: the Helper is writing {len(todo)} message(s) of chat {cid} into its summary{wait}")
+        if first:
+            agent.log(f"chat memory: the Helper is writing {len(todo)} message(s) of chat {cid} into its summary")
         first = False
-        helper.progress_done(cid, x["id"])   # its own progress entries go into the summary with it
         d = saved(cid)
         mem = d.get("memory") or {}
         text_all = _for_helper(x, d)
