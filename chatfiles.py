@@ -19,7 +19,7 @@ import filestore
 
 UP = agent.STATE / "chat_uploads"
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-_VISION = {"t": 0.0, "v": False}
+_VISION = {}   # model -> {"t": when it was asked, "v": whether its server can look at images}
 _SWEPT = [0.0]
 ORPHAN_SECONDS = 24 * 3600   # an upload that was never sent is removed after this long
 
@@ -112,25 +112,27 @@ def read_text(p):
         return None
 
 
-def vision():
-    """True when the Assistant's server says it can look at images. Asked again after 20 seconds."""
-    if time.time() - _VISION["t"] < 20:
-        return _VISION["v"]
+def vision(model="pa"):
+    """True when the server of the model that answers (the Assistant, "pa", or the Helper, "hp") says it can look at
+    images. Asked again after 20 seconds. The Helper's server is always an external one."""
+    have = _VISION.get(model)
+    if have and time.time() - have["t"] < 20:
+        return have["v"]
     ok = False
     try:
         import applier
         import remote
-        ext = remote.enabled("pa")
-        base = remote.base("pa") if ext else f"http://127.0.0.1:{applier.PORT['pa']}"
+        ext = model != "pa" or remote.enabled("pa")
+        base = remote.base(model) if ext else f"http://127.0.0.1:{applier.PORT['pa']}"
         req = urllib.request.Request(base.rstrip("/") + "/props")
-        key = remote.saved_key("pa") if ext else ""
+        key = remote.saved_key(model) if ext else ""
         if key:
             req.add_header("Authorization", "Bearer " + key)
         with urllib.request.urlopen(req, timeout=3) as r:
             ok = bool((json.load(r).get("modalities") or {}).get("vision"))
     except Exception:
         ok = False
-    _VISION.update(t=time.time(), v=ok)
+    _VISION[model] = {"t": time.time(), "v": ok}
     return ok
 
 

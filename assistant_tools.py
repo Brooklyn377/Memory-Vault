@@ -11,6 +11,8 @@ propose. Those
 paths look like git/<server name>/README.md."""
 import json
 import re
+import threading
+from collections.abc import MutableMapping
 
 import agent
 import gitrepos
@@ -187,13 +189,42 @@ def repos():
     return "\n".join(out) or "No Git servers the Assistant has a token for."
 
 
-CHAT = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None}   # the chat message being answered:
+class _PerAnswer(MutableMapping):
+    """The chat message being answered, one per thread: the Assistant's and the Helper's answers run side by side, each in
+    a thread of its own, so each sees only its own message here."""
+
+    def __init__(self):
+        self._t = threading.local()
+
+    def _d(self):
+        d = getattr(self._t, "d", None)
+        if d is None:
+            d = self._t.d = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None, "who": "pa"}
+        return d
+
+    def __getitem__(self, k):
+        return self._d()[k]
+
+    def __setitem__(self, k, v):
+        self._d()[k] = v
+
+    def __delitem__(self, k):
+        del self._d()[k]
+
+    def __iter__(self):
+        return iter(self._d())
+
+    def __len__(self):
+        return len(self._d())
+
+
+CHAT = _PerAnswer()   # the chat message being answered:
 # its id (so a proposed change records where it came from), the chat it is in (its to-do list), the web looked at so far, and for a sandbox command: cancel() says the
-# answer was stopped or deleted, show() tells the chat page what is running
+# answer was stopped or deleted, show() tells the chat page what is running; who: "pa" the Assistant or "hp" the Helper answers it
 
 
-def start_message(mid, cancel=None, show=None, chat=""):
-    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show)
+def start_message(mid, cancel=None, show=None, chat="", who="pa"):
+    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who)
 
 
 def _web_ready():

@@ -1,7 +1,8 @@
 """Chat window. Messages are JSON files in <state>/chat/. The web page only queues and reads them;
-`ui_chat.py --watch` (one slow worker) answers them.
-  plain message   -> the Assistant answers it, starting from a search of the note names and text and their linked notes.
-                     It waits for the Assistant like any call waits for its model; nothing else answers in its place.
+`ui_chat.py --watch` answers them, in two lines side by side: the Assistant's, and the Helper's for chats you switched
+to the Helper in the + menu. Each line answers one message at a time; messages in one chat are answered in order.
+  plain message   -> the Assistant (or the Helper, if the chat is switched to it) answers it with its tools.
+                     It waits for that model like any call waits for its model; nothing else answers in its place.
   /fix <text>     -> the Reviewer restates what it understood; only your "Yes" files it to the inbox
 A failed Assistant answer is not retried by itself: the message is marked failed, an Ask card says why, and
 "Send again" on the Chat page queues it again.
@@ -221,6 +222,26 @@ def chats(archived=False):
     return sorted((c for c in out.values() if archived or not c["archived"]), key=lambda c: c["last"], reverse=True)
 
 
+def answerer(cid):
+    """Who answers this chat's messages: "hp" when you switched it to the Helper in the + menu, else "pa", the Assistant."""
+    return "hp" if _meta().get(cid, {}).get("helper") else "pa"
+
+
+NAME = {"pa": "the Assistant", "hp": "the Helper"}
+
+
+def set_answerer(cid, use_helper):
+    """The + menu's choice for one chat. It stays until you change it; a message not answered yet follows it."""
+    if not any(c["id"] == cid for c in chats(True)):
+        raise ValueError("there is no such chat")
+    if use_helper:
+        import helper
+        why = helper.why_off()
+        if why:
+            raise ValueError(f"The Helper is off ({why})")
+    _set_meta(cid, helper=bool(use_helper))
+
+
 def rename_chat(cid, title):
     if not any(c["id"] == cid for c in chats(True)):
         raise ValueError("there is no such chat")
@@ -248,7 +269,7 @@ def delete_chat(cid):
     return len(mine)
 
 
-def send(text, chat="", files=None):
+def send(text, chat="", files=None, use_helper=False):
     text = str(text).strip()
     kind = "correction" if re.match(r"(?i)/fix\b", text) else "lookup"
     if kind == "correction":
@@ -267,6 +288,8 @@ def send(text, chat="", files=None):
     if files:
         m["files"] = chatfiles.attach(files, mid)
     m["chat"] = chat if chat not in ("", "new") else m["id"]   # a new chat is named after its first message
+    if chat in ("", "new") and use_helper:   # the + menu's choice in a chat that had no messages yet
+        _set_meta(m["chat"], helper=True)
     _save(m)
     return m
 
@@ -422,12 +445,45 @@ def _ask_assistant_once(system, messages, label="chat", m=None, cancel=None):
     return (r.get("content") or "").strip()
 
 
+def _ask_helper(system, messages, label, m):
+    """One call of an answer the Helper gives in the Assistant's place: the same prompt and messages, on the Helper's server
+    with its own settings (helper.answer_call). Its server not answering is tried again every minute, shown under the message."""
+    import helper
+    import thinklog
+
+    def waiting(why):
+        m["note"] = f"The Helper's server did not answer ({why.split(':')[0]}). Trying again every minute; it keeps trying."
+        _save(m)
+    try:
+        return helper.answer_call(system, messages, label, lambda: halted(m), on_wait=waiting)
+    except thinklog.Aborted:
+        if stopped(m):
+            raise Stopped() from None
+        if gone(m):
+            raise Cancelled() from None
+        raise
+    except helper.Full as e:
+        raise HitLimit(_context_text(e.args[0], e.args[1], "hp")) from None
+    except helper.Limit as e:
+        raise HitLimit(_limit_text(e.args[0], e.args[1], bool(e.args[2:] and e.args[2]), "hp")) from None
+    finally:
+        if m.get("note"):
+            m["note"] = ""
+            _save(m)
+
+
 class HitLimit(RuntimeError):
     """The Assistant stopped at a limit instead of finishing. The message says which one and where to change it."""
 
 
-def _limit_text(tokens, cap, has_text):
+def _limit_text(tokens, cap, has_text, who="pa"):
     what = "its reply was cut off" if has_text else "it was still thinking and never got to the answer"
+    if who == "hp":
+        if cap and tokens >= cap * 0.95:
+            return (f"the Helper hit its limit of {cap:,} tokens for a job reply ({what}). Raise \"Job max tokens\" under the "
+                    "Helper on the Settings page.")
+        return (f"the Helper hit the room one answer has on its server after {tokens:,} tokens ({what}): the question, notes, "
+                "earlier chats and its reply did not fit together. " + _context_fix(who))
     if cap and tokens >= cap * 0.95:
         return (f"the Assistant hit its limit of {cap:,} tokens for a chat reply ({what}). Raise \"chat max tokens\" under "
                 "the Assistant on the Settings page.")
@@ -435,12 +491,19 @@ def _limit_text(tokens, cap, has_text):
             "chats and its reply did not fit together. " + _context_fix())
 
 
-def _context_fix():
+def _context_fix(who="pa"):
+    if who == "hp":
+        return ("Raise the Helper's Context or lower its slots on the Settings page, send less (the chat memory settings under "
+                "the Assistant), or switch this chat to the Assistant.")
     return ("Raise the Context of the Assistant's server on the Settings page, or send less: lower \"Chats kept word for word\", "
             "\"Chat memory size that starts compression\" or \"Characters per look-up result\" under the Assistant.")
 
 
-def _context_text(request, window):
+def _context_text(request, window, who="pa"):
+    if who == "hp":
+        return (f"what was sent to the Helper ({request:,} tokens: the question, notes, earlier chats and look-up results) is "
+                f"bigger than the room one answer has on its server ({window:,} tokens: its context divided by its slots), so "
+                "the server refused it. " + _context_fix(who))
     return (f"what was sent to the Assistant ({request:,} tokens: the question, notes, earlier chats and look-up results) is bigger "
             f"than the context window of its server ({window:,} tokens), so the server refused it. " + _context_fix())
 
@@ -826,16 +889,18 @@ def _show_running(m, what):
     _save(m)
 
 
-def assistant_answer(m):
-    """The tool loop: the Assistant runs tools until it answers. It gets your message and nothing else: what it needs from
+def assistant_answer(m, who="pa"):
+    """The tool loop: the Assistant runs tools until it answers. who "hp": the Helper answers in its place, with the same
+    prompt, tools and checks, on its own server (_ask_helper). It gets your message and nothing else: what it needs from
     the vault or a Git server it looks up with its tools. A reply must be nothing but JSON (see _read_reply): anything
     else is sent back with the reason, as often as it takes. Returns (reply, files it opened)."""
     import assistant_tools
     import helper
-    assistant_tools.start_message(m["id"], cancel=lambda: halted(m), show=lambda what: _show_running(m, what), chat=chat_of(m))
+    assistant_tools.start_message(m["id"], cancel=lambda: halted(m), show=lambda what: _show_running(m, what), chat=chat_of(m),
+                                  who=who)
     helper.begin(m)   # Helper jobs started in this answer belong to it; handle() ends them
     text = m["text"]
-    extra, images = chatfiles.context(m.get("files"), chatfiles.vision()) if m.get("files") else ("", [])
+    extra, images = chatfiles.context(m.get("files"), chatfiles.vision(who)) if m.get("files") else ("", [])
     if extra:
         text += "\n\n" + extra
     content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": u}} for u in images] if images else text
@@ -846,9 +911,11 @@ def assistant_answer(m):
     views = []   # (where in msgs, what it said) for each view that worked in this reply: older ones of a file lose their lines
     opened, used, m["work"] = [], 0, []   # work: what it does for this reply, kept with the message for the chat's summary
     last_fail = None   # (the call, why it failed) while the newest call that ran has failed: the same call again is not run
+    whose = NAME[who] + "'s"   # for the activity log
     while True:
         _check(m)
-        text = _ask_assistant(ASSIST_SYS, msgs, "chat" if not used else "assist", m)
+        label = "chat" if not used else "assist"
+        text = _ask_helper(ASSIST_SYS, msgs, label, m) if who == "hp" else _ask_assistant(ASSIST_SYS, msgs, label, m)
         if not re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip():   # blank, and no limit was hit: send it back
             msgs += [{"role": "assistant", "content": "(empty reply)"},
                      {"role": "user", "content": H + 'your last reply was empty, so nothing ran. Reply with one tool call '
@@ -856,7 +923,7 @@ def assistant_answer(m):
             continue
         kind, value = _read_reply(text)
         if kind == "problem":   # never shown as the answer, and nothing in it is run: it goes back with the reason
-            agent.log("chat: sent the Assistant's reply back: " + " ".join(value.split())[:160])
+            agent.log(f"chat: sent {whose} reply back: " + " ".join(value.split())[:160])
             msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": _with_results(value, m)}]
             continue
         if kind == "answer":
@@ -865,7 +932,7 @@ def assistant_answer(m):
                 say = (f"your answer was not shown to the person, because you have made {used} tool call{'' if used == 1 else 's'} "
                        f"in this reply and at least {need} are required before you answer. Do not say what you are about to "
                        'do: do it. Send one tool call {"tool":"<name>","args":{...}} now.')
-                agent.log("chat: sent the Assistant's answer back: " + say[:160])
+                agent.log(f"chat: sent {whose} answer back: " + say[:160])
                 msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": _with_results(H + say, m)}]
                 continue
             left = chattodo.required_open(chat_of(m))
@@ -874,13 +941,13 @@ def assistant_answer(m):
                        "you answer, and they are not done: " + "; ".join(f"{s['n']}. {s['text']}" for s in left) + ". Do them "
                        "and tick each off with todo_done, then answer. If one cannot be done, tick it off and tell the person "
                        "why in your answer.")
-                agent.log("chat: sent the Assistant's answer back: " + say[:160])
+                agent.log(f"chat: sent {whose} answer back: " + say[:160])
                 msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": _with_results(H + say, m)}]
                 continue
             wait = helper.blocking(m["id"])   # a Helper job still running, an edit waiting, or results it has not seen
             if not wait:
                 return cited(value), opened
-            agent.log("chat: sent the Assistant's answer back: " + " ".join(wait.split())[:160])
+            agent.log(f"chat: sent {whose} answer back: " + " ".join(wait.split())[:160])
             msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": H + wait + chattodo.block(chat_of(m))}]
             continue
         _check(m)   # deleted or stopped while it was thinking: its tool is not run
@@ -917,7 +984,7 @@ def assistant_answer(m):
             else:
                 say, last_fail = H + f"the result of your call to {name}:\n{result}", None
         if not say.startswith(H + "the result") and name not in helper.HELPER_TOOLS:
-            agent.log(f"chat: sent the Assistant's {name} call back: " + " ".join(say[len(H):].split())[:160])
+            agent.log(f"chat: sent {whose} {name} call back: " + " ".join(say[len(H):].split())[:160])
         msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": _with_results(say, m)}]
         if name == "view" and say.startswith(H + "the result"):
             views.append((len(msgs) - 1, say))
@@ -953,12 +1020,15 @@ def earlier_turns(m):
 def handle(m, who="gpt"):
     _check(m)
     top, extra = [], []
-    if who == "pa":
+    if who in ("pa", "hp"):
         import turns
         import helper
         try:
-            with turns.hold("pa"):   # the whole task keeps the Assistant's turn, also while a tool runs between its calls
-                reply, opened = assistant_answer(m)
+            if who == "pa":
+                with turns.hold("pa"):   # the whole task keeps the Assistant's turn, also while a tool runs between its calls
+                    reply, opened = assistant_answer(m)
+            else:   # the Helper works outside the turns: it never waits for another model
+                reply, opened = assistant_answer(m, "hp")
         finally:
             helper.end(m["id"])   # stopped, failed or answered: a Helper job still open is stopped
         extra = list(dict.fromkeys(opened))
@@ -973,7 +1043,7 @@ def handle(m, who="gpt"):
         reply = _ask(FIX_SYS, f"{context}\n\nCORRECTION: {m['text']}", m)
     if not reply:
         raise RuntimeError("empty reply")
-    m["reply"], m["sources"], m["by"] = reply, top + extra, "Assistant" if who == "pa" else "Reviewer"
+    m["reply"], m["sources"], m["by"] = reply, top + extra, {"pa": "Assistant", "hp": "Helper"}.get(who, "Reviewer")
     if m["kind"] == "correction":
         m["confirm"] = "pending"
 
@@ -1019,7 +1089,15 @@ def conv_name(day):
     return f"{day}-chat-with-the-assistant-{hashlib.sha1(('assistant-chat-' + day).encode()).hexdigest()[:8]}.md"
 
 
+_ARCHIVE = __import__("threading").Lock()   # the Assistant's and the Helper's lines can both add to one day's file
+
+
 def archive(m):
+    with _ARCHIVE:
+        _archive(m)
+
+
+def _archive(m):
     """Add a replied exchange to its day's conversation file in raw/conversations, in the format of imported chats, so
     the Sweeper reads your chat like any other conversation and the notes can find it. One file per day; the text is
     scrubbed like an import."""
@@ -1051,8 +1129,7 @@ def archive(m):
 
 
 def watch():
-    import applier
-    import reviewer
+    import threading
     agent.log("chat worker started")
     import jobs
     import sandbox
@@ -1073,78 +1150,154 @@ def watch():
                 _save(m)
             except Exception as e:
                 agent.log(f"chat: could not save {m['id']} as a conversation ({type(e).__name__}: {str(e)[:80]})")
+    threading.Thread(target=_line, args=("hp",), daemon=True, name="chat-helper").start()
+    _line("pa")
+
+
+_PICK = __import__("threading").Lock()   # the two lines pick their next message, and write notes on waiting ones, one at a time
+EARLIER = "Waiting for the answer to your earlier message in this chat."
+
+
+def _route(m):
+    """Who answers a message: "gpt" (the Reviewer) for a /fix correction, else the chat's current choice ("pa" or "hp")."""
+    return "gpt" if m["kind"] == "correction" else answerer(chat_of(m))
+
+
+def _note(m, text):
+    if m.get("note", "") != text:
+        m["note"] = text
+        _save(m)
+
+
+def _why_not(who):
+    """'' when this model can answer now, else the note for a message that waits for it."""
+    import applier
+    import reviewer
+    if who == "pa":
+        return "" if applier.usable("pa") else "The Assistant is not available yet: choose its model or server on the Settings page, and turn it on."
+    if who == "gpt":
+        return "" if reviewer.ready() else "The Reviewer is not available yet."
+    import helper
+    why = helper.why_off()
+    return (f"The Helper is off ({why}). This message waits until it is back, or switch this chat to the Assistant in the + "
+            "menu.") if why else ""
+
+
+def _next(line):
+    """The oldest message this line may answer now, marked working; None if there is none. The Assistant's line ("pa") also
+    answers /fix corrections (the Reviewer). Messages in one chat go in order: only a chat's oldest queued message can
+    start, and not while another message of that chat is being answered. A message waiting for that, or for its model,
+    gets a note saying so."""
+    mine = ("pa", "gpt") if line == "pa" else ("hp",)
+    with _PICK:
+        msgs = _all()
+        busy = {chat_of(x) for x in msgs if x["status"] == "working"}
+        first, why, pick = {}, {}, None
+        for x in msgs:
+            if x["status"] != "queued":
+                continue
+            who = _route(x)
+            head = first.setdefault(chat_of(x), x) is x and chat_of(x) not in busy
+            if who not in mine:
+                continue
+            if not head:
+                _note(x, EARLIER)
+                continue
+            if who not in why:
+                why[who] = _why_not(who)
+            if why[who] or pick:
+                _note(x, why[who] or "")
+                continue
+            pick = x
+        if pick:
+            pick.update(note="", status="working", line=_route(pick))
+            _save(pick)
+        return pick
+
+
+def _idle(line):
+    """Nothing to answer in this line. The Assistant's line does the chat memory's idle work when no message is queued or
+    being answered in either line."""
+    if line == "pa" and not any(x["status"] in ("queued", "working") for x in _all()):
+        try:   # idle: the chat memory is compressed here when it has grown past its size
+            import chatmemory
+            chatmemory.run(lambda: any(x["status"] == "queued" for x in _all()))
+            chatfiles.sweep(lambda: {f.get("id") for x in _all() for f in x.get("files") or []})
+        except Exception as e:
+            agent.log(f"chat memory: {type(e).__name__}: {str(e)[:120]}")
+    time.sleep(10 if line == "pa" else 5)
+
+
+def _line(line):
+    """One line of answers: "pa" the Assistant's (and the Reviewer's /fix), "hp" the Helper's. Never ends."""
     while True:
-        todo = [m for m in _all() if m["status"] == "queued"]
-        if not todo:
-            try:   # idle: the chat memory is compressed here when it has grown past its size
-                import chatmemory
-                chatmemory.run(lambda: any(x["status"] == "queued" for x in _all()))
-                chatfiles.sweep(lambda: {f.get("id") for x in _all() for f in x.get("files") or []})
-            except Exception as e:
-                agent.log(f"chat memory: {type(e).__name__}: {str(e)[:120]}")
-            time.sleep(10)
-            continue
-        m = todo[0]
-        who = "pa" if m["kind"] == "lookup" else "gpt"   # your questions go to the Assistant, a /fix correction to the Reviewer
-        if not (applier.usable("pa") if who == "pa" else reviewer.ready()):
-            note = ("The Assistant is not available yet: choose its model or server on the Settings page, and turn it on."
-                    if who == "pa" else "The Reviewer is not available yet.")
-            if m.get("note") != note:
-                m["note"] = note
-                _save(m)
+        try:
+            m = _next(line)
+        except Exception as e:
+            agent.log(f"chat: the {line} line could not pick a message ({type(e).__name__}: {str(e)[:120]})")
             time.sleep(30)
             continue
-        m["note"] = ""
-        m["status"] = "working"
-        _save(m)
+        if not m:
+            _idle(line)
+            continue
+        _answer(m, m["line"])
+
+
+def _answer(m, who):
+    name = NAME.get(who, "the Reviewer")
+    try:
+        handle(m, who)
+        if gone(m):   # deleted while it was being answered: nothing is saved or filed
+            agent.log(f"chat: {m['id']} was deleted while it was being answered; the answer was dropped")
+            return
+        m["status"] = "replied"
+        (HALT / m["id"]).unlink(missing_ok=True)   # Stop answer pressed just as it finished: the answer stands
+        agent.log(f"chat: replied to {m['id']} ({m['by']})")
+        try:   # your chat is also a conversation in the vault: a failure here never fails the reply
+            archive(m)
+            m["archived"] = True
+        except Exception as ae:
+            agent.log(f"chat: could not save {m['id']} as a conversation ({type(ae).__name__}: {str(ae)[:80]})")
+    except Exception as e:
+        m.pop("running", None)
+        if gone(m) or isinstance(e, Cancelled):   # deleted: stopped on purpose, not a failure
+            agent.log(f"chat: {m['id']} was deleted while it was being answered; stopped")
+            return
+        if stopped(m) or isinstance(e, Stopped):   # Stop answer: not a failure, and Send again is left to you
+            (HALT / m["id"]).unlink(missing_ok=True)
+            m["status"], m["reply"] = "stopped", STOPPED_TEXT.replace("the Assistant", name)
+            _save(m)
+            agent.log(f"chat: the answer to {m['id']} was stopped by you")
+            return
+        why = f"{type(e).__name__}: {str(e)[:400]}"
+        import thinklog
+        if isinstance(e, thinklog.Aborted):   # you switched or stopped the server: answer it again with what is current
+            m["status"], m["reply"] = "queued", ""
+            agent.log(f"chat: {m['id']} cut off by a server switch or stop; queued again")
+        elif who == "pa":   # no retry timer and no Ask card: the chat says why, and "Send again" is left to you
+            m["status"] = "error"
+            m["reply"] = (f"The Assistant could not answer: {why}. Send again queues this message again. If it keeps failing, "
+                          "check the Assistant's server on the Settings page.")
+            agent.log(f"chat: {m['id']} failed on the Assistant ({why})")
+        elif who == "hp":
+            m["status"] = "error"
+            m["reply"] = (f"The Helper could not answer: {why}. Send again queues this message again. If it keeps failing, "
+                          "check the Helper's server on the Settings page.")
+            agent.log(f"chat: {m['id']} failed on the Helper ({why})")
+        else:
+            m["tries"] += 1
+            m["status"] = "error" if m["tries"] >= __import__("tuning").get("chat.fix_tries") else "queued"
+            if m["status"] == "error":
+                m["reply"] = f"Could not answer: {type(e).__name__}"
+            agent.log(f"chat: {m['id']} failed ({why}), try {m['tries']}")
+            time.sleep(60)
+    _save(m)
+    if m["status"] == "replied" and m["kind"] == "lookup":
         try:
-            handle(m, who)
-            if gone(m):   # deleted while it was being answered: nothing is saved or filed
-                agent.log(f"chat: {m['id']} was deleted while it was being answered; the answer was dropped")
-                continue
-            m["status"] = "replied"
-            (HALT / m["id"]).unlink(missing_ok=True)   # Stop answer pressed just as it finished: the answer stands
-            agent.log(f"chat: replied to {m['id']} ({m['by']})")
-            try:   # your chat is also a conversation in the vault: a failure here never fails the reply
-                archive(m)
-                m["archived"] = True
-            except Exception as ae:
-                agent.log(f"chat: could not save {m['id']} as a conversation ({type(ae).__name__}: {str(ae)[:80]})")
+            import helper
+            helper.after_answer(m)
         except Exception as e:
-            m.pop("running", None)
-            if gone(m) or isinstance(e, Cancelled):   # deleted: stopped on purpose, not a failure
-                agent.log(f"chat: {m['id']} was deleted while it was being answered; stopped")
-                continue
-            if stopped(m) or isinstance(e, Stopped):   # Stop answer: not a failure, and Send again is left to you
-                (HALT / m["id"]).unlink(missing_ok=True)
-                m["status"], m["reply"] = "stopped", STOPPED_TEXT
-                _save(m)
-                agent.log(f"chat: the answer to {m['id']} was stopped by you")
-                continue
-            why = f"{type(e).__name__}: {str(e)[:400]}"
-            import thinklog
-            if isinstance(e, thinklog.Aborted):   # you switched or stopped the server: answer it again with what is current
-                m["status"], m["reply"] = "queued", ""
-                agent.log(f"chat: {m['id']} cut off by a server switch or stop; queued again")
-            elif who == "pa":   # no retry timer and no Ask card: the chat says why, and "Send again" is left to you
-                m["status"] = "error"
-                m["reply"] = (f"The Assistant could not answer: {why}. Send again queues this message again. If it keeps failing, "
-                              "check the Assistant's server on the Settings page.")
-                agent.log(f"chat: {m['id']} failed on the Assistant ({why})")
-            else:
-                m["tries"] += 1
-                m["status"] = "error" if m["tries"] >= __import__("tuning").get("chat.fix_tries") else "queued"
-                if m["status"] == "error":
-                    m["reply"] = f"Could not answer: {type(e).__name__}"
-                agent.log(f"chat: {m['id']} failed ({why}), try {m['tries']}")
-                time.sleep(60)
-        _save(m)
-        if m["status"] == "replied" and m["kind"] == "lookup":
-            try:
-                import helper
-                helper.after_answer(m)
-            except Exception as e:
-                agent.log(f"chat memory: {type(e).__name__}: {str(e)[:120]}")
+            agent.log(f"chat memory: {type(e).__name__}: {str(e)[:120]}")
 
 
 # ---------- web ----------
@@ -1171,7 +1324,9 @@ def register(app, authed):
         if before:
             return {"messages": page, "more": len(msgs) > len(page)}
         import chatmemory
-        return {"messages": page, "more": len(msgs) > len(page), "memory": chatmemory.status(chat), "waiting": bool(asking)}
+        lines = sorted({(_load(mid) or {}).get("line") or "pa" for mid in asking})   # whose answers wait for you: "pa", "hp"
+        return {"messages": page, "more": len(msgs) > len(page), "memory": chatmemory.status(chat), "waiting": lines,
+                "answerer": answerer(chat) if chat and chat != "new" else "pa"}
 
     @router.get("/api/chat/list")
     def chat_chats(request: Request):
@@ -1206,8 +1361,23 @@ def register(app, authed):
 
     @router.get("/api/chat/capabilities")
     def chat_capabilities(request: Request):
+        """What the + menu needs: whether the Assistant's and the Helper's servers read images, and why the Helper cannot
+        answer now ("" when it can)."""
         need(request)
-        return {"images": chatfiles.vision()}
+        import helper
+        off = helper.why_off()
+        return {"images": chatfiles.vision(), "helper_images": False if off else chatfiles.vision("hp"), "helper_off": off}
+
+    @router.post("/api/chat/answerer")
+    async def chat_answerer(request: Request):
+        """The + menu's choice for one chat: the Helper answers it, or the Assistant."""
+        need(request)
+        d = await request.json()
+        try:
+            set_answerer(str(d.get("chat", "")), bool(d.get("helper")))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True}
 
     @router.post("/api/chat/upload")
     async def chat_upload(request: Request, file: UploadFile = File(...)):
@@ -1244,7 +1414,7 @@ def register(app, authed):
         need(request)
         data = await request.json()
         try:
-            m = send(data.get("text", ""), data.get("chat", ""), data.get("files") or [])
+            m = send(data.get("text", ""), data.get("chat", ""), data.get("files") or [], bool(data.get("helper")))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return {"id": m["id"], "chat": m["chat"]}
@@ -1404,23 +1574,26 @@ body.chatpage #dtheme{margin-left:6px}
 <button type="button" class="mi" id="mimg" role="menuitem" aria-disabled="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg><span>Upload an image<small></small></span></button>
 <button type="button" class="mi" id="mcam" role="menuitem" aria-disabled="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Take a picture<small></small></span></button>
 <button type="button" class="mi" id="mfile" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12l-8.5 8.5a5 5 0 01-7-7L14 5a3.3 3.3 0 014.7 4.7L10 18.4a1.7 1.7 0 01-2.4-2.4L15 8.6"/></svg><span>Upload a file</span></button>
+<button type="button" class="mi" id="mwho" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg><span><b style="font-weight:inherit">Answer with the Helper</b><small></small></span></button>
 </div>
 <button class="pri" id="cs" title="Send" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div>
 <input type="file" id="cfin" multiple hidden><input type="file" id="ciin" accept="image/*" multiple hidden><input type="file" id="ccam" accept="image/*" capture="environment" hidden>
 <span id="ce" class="mut"></span></div>
 <script>
 const LABEL={queued:"Queued",working:"Working (this can take a while)",replied:"Replied",error:"Failed",skipped:"Skipped",stopped:"Stopped"};
-let waiting=false;   // a sandbox command, in any chat, is waiting for your answer on its hosts: nothing else is answered meanwhile
+let waiting=[];   // whose answers ("pa" the Assistant, "hp" the Helper) wait for your answer on a sandbox command's hosts: that line answers nothing else meanwhile
+let ans="pa";   // who answers this chat: "pa" the Assistant, "hp" the Helper (the + menu); a chat with no messages yet keeps it here until its first message
+const NM={pa:"The Assistant",hp:"The Helper"},nm={pa:"the Assistant",hp:"the Helper"};
 function clock(since){const s=Math.max(0,Math.floor(Date.now()/1000-since));return Math.floor(s/60)+":"+String(s%60).padStart(2,"0")}
 setInterval(function(){document.querySelectorAll("[data-since]").forEach(function(e){e.textContent=clock(Number(e.dataset.since))})},1000);
-function approvalBox(m){const a=m.approval;
+function approvalBox(m){const a=m.approval,who=NM[m.line]||NM.pa;
  if(a.kind==="remove")return h("div",{class:"msg"},h("div",{class:"bot ask"},   // delete or reset: asked before the Assistant's work is removed
-  h("div",{},a.action==="reset"?"The Assistant wants to reset its sandbox, putting files back to the repository's version and throwing its changes away.":"The Assistant wants to delete a file in its sandbox."),
+  h("div",{},a.action==="reset"?who+" wants to reset its sandbox, putting files back to the repository's version and throwing its changes away.":who+" wants to delete a file in its sandbox."),
   h("div",{},"Git server: "+a.server),h("div",{},"Files: "+a.files.join(", ")),h("div",{},"Why: "+a.why),
   h("div",{class:"mut"},"Nothing is removed unless you allow it."),
   h("button",{class:"pri",onclick:()=>approve(m.id,"allow",a)},"Allow"),h("button",{onclick:()=>approve(m.id,"deny",a)},"Deny")));
  return h("div",{class:"msg"},h("div",{class:"bot ask"},
-  h("div",{},a.live?"The command running in the sandbox wants to reach a host you have not allowed. It is waiting for your answer.":"The Assistant wants to run a command that uses the internet."),
+  h("div",{},a.live?"The command running in the sandbox wants to reach a host you have not allowed. It is waiting for your answer.":who+" wants to run a command that uses the internet."),
   h("div",{},"Git server: "+a.server),h("div",{},"Command: "+a.command),
   h("div",{},"Hosts: "+a.hosts.map(function(x){return x.host+(x.where?" ("+x.where+")":"")}).join(", ")),
   h("div",{class:"mut"},(a.live?"It can reach only the hosts you allow.":"It can reach only these hosts.")+" It runs in the sandbox and cannot see your vault, your tokens or your network."),
@@ -1444,18 +1617,18 @@ function notesList(src){
  return h("div",{class:"mut"},line,btn,more)}
 function bubble(m){
  // The status line (and Delete) sits under your message until there is a reply; then it sits under the reply, on the left
- const st=h("div",{class:m.reply?"st stl":"st"},(m.approval?"Waiting for you":m.status==="queued"&&waiting?"Queued: the Assistant is waiting for your answer above":LABEL[m.status]||m.status)+(m.by&&m.status==="replied"?" · "+m.by:"")+" ",h("button",{class:"del",onclick:()=>removeOne(m.id)},"Delete"));
+ const st=h("div",{class:m.reply?"st stl":"st"},(m.approval?"Waiting for you":m.status==="queued"&&waiting.includes(m.kind==="correction"?"pa":ans)?"Queued: "+nm[m.kind==="correction"?"pa":ans]+" is waiting for your answer above":LABEL[m.status]||m.status)+(m.by&&m.status==="replied"?" · "+m.by:"")+" ",h("button",{class:"del",onclick:()=>removeOne(m.id)},"Delete"));
  const out=[h("div",{class:"me"},(m.kind==="correction"?"/fix ":"")+m.text)];
  if(m.files&&m.files.length)out.push(h("div",{class:"fl"},...m.files.map(f=>{const u="/api/chat/file/"+f.id+"/"+encodeURIComponent(f.name);
   return f.image?h("a",{href:u,target:"_blank",rel:"noopener"},h("img",{src:u,alt:f.name})):h("a",{href:u,target:"_blank",rel:"noopener"},f.name+" · "+kb(f.size))})));
  if(!m.reply)out.push(st);
  if(m.status==="error"||m.status==="stopped")out.push(h("button",{onclick:()=>again(m.id)},"Send again"));
- if(m.note&&m.status==="working")out.push(h("div",{class:"st"},m.note));
+ if(m.note&&(m.status==="working"||m.status==="queued"))out.push(h("div",{class:"st"},m.note));
  if(m.status==="working"){
   if(m.approval)out.push(approvalBox(m));
   else if(m.running){out.push(h("div",{class:"st"},"Running in the sandbox ("+m.running.server+") for ",h("span",{"data-since":String(m.running.since)},clock(m.running.since)),": "+m.running.command));
    out.push(h("div",{class:"st"},"Stay on this page until the command finishes: it may ask you here for more hosts, and some programs give up after about 15 seconds without an answer."))}
-  (m.helper||[]).forEach(j=>out.push(h("div",{class:"st"},"Helper job "+j.n+": "+({running:"running",waiting:"waiting in line",server:"waiting for its server",edit:"edit "+j.edit+" waiting for the Assistant"}[j.state]||j.state)+" · "+j.task)));}
+  (m.helper||[]).forEach(j=>out.push(h("div",{class:"st"},"Helper job "+j.n+": "+({running:"running",waiting:"waiting in line",server:"waiting for its server",edit:"edit "+j.edit+" waiting for "+(nm[m.line]||nm.pa)}[j.state]||j.state)+" · "+j.task)));}
  if(m.reply){const box=h("div",{class:"msg"},h("div",{class:"bot"},m.reply));
   if(m.sources&&m.sources.length)box.append(notesList(m.sources));
   if(m.web&&m.web.length)box.append(webList(m.web));
@@ -1468,15 +1641,16 @@ let older=[],more=false,loadingOlder=false,lastSeen="",chatId="";   // chatId: t
 function fromHash(){return decodeURIComponent(location.hash.slice(1))}
 async function pick(){const h=fromHash();if(h){chatId=h;return}
  try{const d=await api("/api/chat/list");chatId=d.chats.length?d.chats[0].id:"new"}catch(e){chatId="new"}}
-function reset(){older=[];latest=[];more=false;lastSeen="";$("#thread").replaceChildren()}
+function reset(){older=[];latest=[];more=false;lastSeen="";ans="pa";$("#thread").replaceChildren();drawWho()}
 addEventListener("hashchange",function(){if(fromHash()===chatId)return;chatId=fromHash()||"new";reset();load()});
 function show(list){$("#thread").replaceChildren(...(list.length?[...(more?[h("div",{class:"mut",style:"text-align:center"},"Scroll up for earlier messages")]:[]),...list.flatMap(bubble)]:[h("div",{class:"card mut"},"Ask a question about your notes, or start with /fix to correct a note.")]))}
 let latest=[];
 function everything(){const first=latest.length?latest[0].id:"~";return older.filter(m=>m.id<first).concat(latest)}
 async function load(){try{const d=await api("/api/chat?chat="+encodeURIComponent(chatId||"new"));
- latest=d.messages;waiting=!!d.waiting;if(!older.length)more=d.more;show(everything());
+ if(chatId!=="new")ans=d.answerer||"pa";
+ latest=d.messages;waiting=d.waiting||[];if(!older.length)more=d.more;show(everything());drawWho();
  const mm=d.memory;
- $("#cuseB").textContent=mm?(mm.summary?"Summary "+mm.summary.toLocaleString()+" words":"No summary yet")+" · chat memory "+mm.words.toLocaleString()+" of "+mm.limit.toLocaleString()+" words"+(mm.helper?" · compressing (the Helper)":mm.running||mm.requested?" · compressing":""):"";
+ $("#cuseB").textContent=(ans==="hp"?"The Helper answers this chat"+(mm?" · ":""):"")+(mm?(mm.summary?"Summary "+mm.summary.toLocaleString()+" words":"No summary yet")+" · chat memory "+mm.words.toLocaleString()+" of "+mm.limit.toLocaleString()+" words"+(mm.helper?" · compressing (the Helper)":mm.running||mm.requested?" · compressing":""):"");
  const busy=latest.find(function(m){return m.status==="working"});   // Stop answer: only while a message of this chat is being answered
  $("#cstop").hidden=!busy;$("#cstop").onclick=busy?function(){stopAnswer(busy.id)}:null;
  const tail=latest.length?latest[latest.length-1].id:"";if(tail!==lastSeen){lastSeen=tail;window.scrollTo(0,document.body.scrollHeight)}}catch(e){}
@@ -1517,7 +1691,7 @@ lift();
 const ct=$("#ct");
 function fit(){ct.style.height="auto";ct.style.height=Math.min(ct.scrollHeight+2,parseFloat(getComputedStyle(ct).maxHeight))+"px"}   // one line, then grows to its maximum and scrolls
 ct.addEventListener("input",fit);fit();
-let pend=[],caps={images:false};   // files waiting to go with the next message
+let pend=[],caps={images:false,helper_images:false,helper_off:""};   // files waiting to go with the next message
 const kb=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(0)+" KB":(n/1048576).toFixed(1)+" MB";
 function chips(){$("#catt").replaceChildren(...pend.map(p=>h("div",{class:"chip2"+(p.err?" bad":"")},
  h("span",{},p.name+(p.err?" · "+p.err:p.id?" · "+kb(p.size):" · uploading...")),
@@ -1526,25 +1700,35 @@ async function dropPend(p){pend=pend.filter(x=>x!==p);chips();
  if(p.id)try{await api("/api/chat/upload/discard",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:p.id})})}catch(e){}}
 async function addFiles(list){for(const f of list){
  const p={name:f.name};pend.push(p);
- if(f.type.startsWith("image/")&&!caps.images){p.err="the Assistant's server cannot read images";chips();continue}
+ if(f.type.startsWith("image/")&&!(ans==="hp"?caps.helper_images:caps.images)){p.err=nm[ans]+"'s server cannot read images";chips();continue}
  chips();
  try{const fd=new FormData();fd.append("file",f,f.name);Object.assign(p,await api("/api/chat/upload",{method:"POST",body:fd}))}catch(e){p.err=e.message}
  chips()}}
-const menu=$("#cmenu"),NOIMG="The Assistant's server does not support images";
+const menu=$("#cmenu");
 $("#cp").onclick=e=>{e.stopPropagation();menu.hidden=!menu.hidden};
 document.addEventListener("click",e=>{if(!menu.contains(e.target))menu.hidden=true});
 $("#mfile").onclick=()=>{menu.hidden=true;$("#cfin").click()};
 $("#mimg").onclick=()=>{if($("#mimg").getAttribute("aria-disabled")==="true")return;menu.hidden=true;$("#ciin").click()};
 $("#mcam").onclick=()=>{if($("#mcam").getAttribute("aria-disabled")==="true")return;menu.hidden=true;$("#ccam").click()};
 for(const id of ["cfin","ciin","ccam"])$("#"+id).onchange=e=>{addFiles([...e.target.files]);e.target.value=""};
-async function refreshCaps(){try{caps=await api("/api/chat/capabilities")}catch(e){}
- for(const id of ["mimg","mcam"]){$("#"+id).setAttribute("aria-disabled",String(!caps.images));$("#"+id).querySelector("small").textContent=caps.images?"":NOIMG}}
+async function refreshCaps(){try{caps=await api("/api/chat/capabilities")}catch(e){}drawWho()}
+// The + menu follows who answers this chat: its image items, and the item that switches between the Assistant and the Helper
+function drawWho(){const img=ans==="hp"?caps.helper_images:caps.images,w=$("#mwho");
+ for(const id of ["mimg","mcam"]){$("#"+id).setAttribute("aria-disabled",String(!img));$("#"+id).querySelector("small").textContent=img?"":NM[ans]+"'s server does not support images"}
+ const off=ans!=="hp"&&caps.helper_off;
+ w.setAttribute("aria-disabled",String(!!off));
+ w.querySelector("b").textContent=ans==="hp"?"Answer with the Assistant":"Answer with the Helper";
+ w.querySelector("small").textContent=ans==="hp"?"Switch this chat back to the Assistant":off?"The Helper is off ("+caps.helper_off+")":"For quick answers and look-ups in this chat"}
+$("#mwho").onclick=async()=>{if($("#mwho").getAttribute("aria-disabled")==="true")return;menu.hidden=true;const want=ans!=="hp";
+ if(chatId==="new"){ans=want?"hp":"pa";drawWho();load();return}
+ try{await api("/api/chat/answerer",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat:chatId,helper:want})});ans=want?"hp":"pa";drawWho();load()}
+ catch(e){$("#ce").textContent=e.message}};
 refreshCaps();setInterval(refreshCaps,30000);
 $("#cs").onclick=async()=>{const t=$("#ct").value.trim(),ids=pend.filter(p=>p.id).map(p=>p.id);
  if(pend.some(p=>!p.id&&!p.err)){$("#ce").textContent="Wait for the files to finish uploading.";return}
  if(!t){if(ids.length)$("#ce").textContent="Type a message to go with the files.";return}
  $("#cs").disabled=true;$("#ce").textContent="";
- try{const r=await api("/api/chat/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,chat:chatId,files:ids})});$("#ct").value="";fit();pend=[];chips();
+ try{const r=await api("/api/chat/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,chat:chatId,files:ids,helper:chatId==="new"&&ans==="hp"})});$("#ct").value="";fit();pend=[];chips();
   if(chatId==="new"){chatId=r.chat;location.hash=r.chat}   // the first message names the chat
   await load();sideChats()}
  catch(e){$("#ce").textContent=e.message}$("#cs").disabled=false};

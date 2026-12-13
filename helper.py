@@ -253,7 +253,7 @@ def _call(system, msgs, label, fill=None, cancel=None, on_wait=None):
     import ui_settings
     import settings
     s = settings.get(MODEL)
-    cap = s["max_tokens"]["job" if label == "job" else "memory"]
+    cap = s["max_tokens"]["job" if label in ("job", "chat", "assist") else "memory"]   # a chat answer uses the job limit
     body = {"model": s.get("model_file") or "helper", "temperature": s["temperature"], "max_tokens": cap,
             "messages": [{"role": "system", "content": system}] + msgs, "fill": fill or {}}
     caps = ui_settings.caps(ui_settings.capname(MODEL, s))
@@ -285,7 +285,7 @@ def _call(system, msgs, label, fill=None, cancel=None, on_wait=None):
                 time.sleep(1)
             continue
         if r.get("finish_reason") == "length":
-            raise Limit(r.get("tokens") or 0, cap)
+            raise Limit(r.get("tokens") or 0, cap, bool((r.get("content") or "").strip()))   # whether it had written any reply
         return (r.get("content") or "").strip()
 
 
@@ -371,8 +371,9 @@ def collect(mid):
 
 # ---------- the Helper's slots: one pool for jobs and summaries, first come, first served ----------
 # A job holds its slot while it works (also while one of its tools runs), and gives it up while an edit waits for the
-# Assistant. A summary holds one for each call. So the Helper is never sent more than it can run.
-POOL = {"busy": {"job": 0, "memory": 0}, "line": []}   # line: the callers waiting for a slot, oldest first
+# Assistant. A summary holds one for each call, and so does a chat answer the Helper gives (answer_call): between its
+# calls it holds none, so the jobs it starts can run. So the Helper is never sent more than it can run.
+POOL = {"busy": {"job": 0, "memory": 0, "answer": 0}, "line": []}   # line: the callers waiting for a slot, oldest first
 
 
 def _acquire(kind, stop=None):
@@ -419,6 +420,24 @@ def memory_call(system, msgs, label, fill=None):
         return _call(system, msgs, label, fill=fill, cancel=lambda: not on())
     finally:
         _release("memory")
+
+
+def answer_call(system, msgs, label, halted, on_wait=None):
+    """One call of a chat answer the Helper gives in the Assistant's place (ui_chat.assistant_answer), with the Assistant's
+    prompt and tools, in a slot of its own for this call. Ends (thinklog.Aborted) when the answer is stopped or deleted
+    (halted()), or the Helper is turned off or its server is switched, also while it waits for a slot."""
+    import thinklog
+
+    def stop():
+        if halted():
+            raise thinklog.Aborted("helper: the answer was stopped")
+        if not on():
+            raise thinklog.Aborted("helper: the Helper is off")
+    _acquire("answer", stop)
+    try:
+        return _call(system, msgs, label, fill=assist_fill(), cancel=lambda: halted() or not on(), on_wait=on_wait)
+    finally:
+        _release("answer")
 
 
 def _take_slot(job):
@@ -560,8 +579,9 @@ def _start(mid, args, halted):
     if used < most:   # a slot is free, but others asked for it first
         return (f"Helper job {job.n} is waiting in line: it is number {ahead + 1} in line for the Helper's {most} slots. "
                 "It starts when one is free.")
-    what = " and ".join(x for x in (f"{busy['job']} job{'s' if busy['job'] != 1 else ''}" if busy["job"] else "",
-                                     f"{busy['memory']} chat memory call{'s' if busy['memory'] != 1 else ''}" if busy["memory"] else "") if x)
+    what = _and([x for x in (f"{busy['job']} job{'s' if busy['job'] != 1 else ''}" if busy["job"] else "",
+                                     f"{busy['memory']} chat memory call{'s' if busy['memory'] != 1 else ''}" if busy["memory"] else "",
+                                     f"{busy['answer']} chat answer{'s' if busy['answer'] != 1 else ''}" if busy["answer"] else "") if x])
     return (f"Helper job {job.n} is waiting in line: all {most} of the Helper's slots are busy ({what}), and it is number "
             f"{ahead + 1} in line. It starts when one is free.")
 

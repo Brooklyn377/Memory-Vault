@@ -651,13 +651,26 @@ def _limit():
 # The tools that work by line number (replace_lines, insert, copy) need the file as the Assistant last saw it: view, or
 # grep, shows the numbers, and its own edits keep them current. Anything else that changes the file (a command, the
 # repository moving on) makes them stale, and the tool asks it to view the file again. (Git server id, path) -> fingerprint.
-SEEN = {}
+SEEN = {}   # (who answers: "pa" the Assistant or "hp" the Helper, Git server id, path) -> (fingerprint, lines viewed)
+LAST = {}   # (Git server id, path) -> (fingerprint after the change, who answered) for the newest change by an editor tool
+WHOSE = {"pa": "the Assistant's", "hp": "the Helper's"}
+
+
+def _who():
+    """Which chat answer is calling: the Assistant's or the Helper's. They run side by side, each with its own lines viewed."""
+    import assistant_tools
+    return assistant_tools.CHAT.get("who") or "pa"
+
+
+def _wrote(e, inner, p):
+    """An editor tool changed this file: remembered, so the other answer is told who changed it under it."""
+    LAST[(e["id"], inner)] = (_sha(p), _who())
 
 
 def _saw(e, inner, p, a, b):
     """The Assistant viewed lines a to b of this file as it is now. Only view counts: grep shows lines out of context,
     and its own changes never count as having read the file."""
-    key, sha = (e["id"], inner), _sha(p)
+    key, sha = (_who(), e["id"], inner), _sha(p)
     have = SEEN.get(key)
     lines = have[1] if have and have[0] == sha else set()
     lines.update(range(a, b + 1))
@@ -666,10 +679,15 @@ def _saw(e, inner, p, a, b):
 
 def _fresh(e, inner, p, a, b):
     """Refused unless lines a to b (none when a > b: an empty file) were viewed after the file last changed."""
-    have = SEEN.get((e["id"], inner))
-    if have and have[0] == _sha(p) and all(n in have[1] for n in range(a, b + 1)):
+    who, sha = _who(), _sha(p)
+    have = SEEN.get((who, e["id"], inner))
+    if have and have[0] == sha and all(n in have[1] for n in range(a, b + 1)):
         return
     label = _label(e, inner)
+    last = LAST.get((e["id"], inner))
+    if have and have[0] != sha and last and last[0] == sha and last[1] != who:   # the other answer changed it since
+        raise Refused(f"Nothing was changed: {label} was changed by the other answer ({WHOSE.get(last[1], last[1])}) since you "
+                      "viewed it. View it again, then make the change.")
     if a > b:
         raise Refused(f"Nothing was changed: you have not viewed {label} since it last changed. View it, then make the change.")
     what = f"line {a}" if a == b else f"lines {a} to {b}"
@@ -757,6 +775,7 @@ def create(path, text):
         raise Refused("Nothing was changed: give the start of the file as text, in text.")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(text.encode("utf-8"))
+    _wrote(e, inner, p)
     return (f"Created {_label(e, inner)} ({len(text.splitlines())} lines) in the working copy. It is not in the repository "
             "until you propose it and the person approves.")
 
@@ -776,6 +795,7 @@ def replace(path, old, new):
     at = current[:current.index(old)].count("\n") + 1
     _fresh(e, inner, p, at, at + (old[:-1] if old.endswith("\n") else old).count("\n"))   # the lines the text is on
     p.write_bytes(current.replace(old, new, 1).encode("utf-8"))
+    _wrote(e, inner, p)
     return f"Replaced it in {label}, starting at line {at}. The change is in the working copy only."
 
 
@@ -793,6 +813,7 @@ def insert(path, line, text):
         lines[at - 1] += "\n"
     lines.insert(at, text if text.endswith("\n") else text + "\n")
     p.write_bytes("".join(lines).encode("utf-8"))
+    _wrote(e, inner, p)
     return f"Added {len(text.splitlines())} line(s) to {label} after line {at}. The change is in the working copy only."
 
 
@@ -814,6 +835,7 @@ def replace_lines(path, start, end, text):
         new[-1] += "\n"
     lines[a - 1:b] = new
     p.write_bytes("".join(lines).encode("utf-8"))
+    _wrote(e, inner, p)
     done = f"Replaced lines {a} to {b} of {label} with {len(new)} line{'s' if len(new) != 1 else ''}. The change is in the working copy only."
     if not new:
         return done + " Those lines are gone; the lines after them moved up."
@@ -878,6 +900,7 @@ def copy(src, start, end, dest, line, move=False):
             raise Refused(f"Nothing was changed: {dlabel} does not exist yet, so the lines would start a new file: leave line out.")
         dp.parent.mkdir(parents=True, exist_ok=True)
         dp.write_bytes("".join(block).encode("utf-8"))
+        _wrote(de, dinner, dp)
         where, first = f"into a new file {dlabel}", 1
     else:
         if dp.is_dir() and not dp.is_symlink():
@@ -896,10 +919,12 @@ def copy(src, start, end, dest, line, move=False):
             at = at - n if at >= b else at
         dlines[at:at] = block
         dp.write_bytes("".join(dlines).encode("utf-8"))
+        _wrote(de, dinner, dp)
         where, first = f"into {dlabel} after line {at}", at + 1
     if move and not same:
         rest = slines[:a - 1] + slines[b:]
         sp.write_bytes("".join(rest).encode("utf-8"))
+        _wrote(se, sinner, sp)
     verb = "Moved" if move else "Copied"
     return (f"{verb} lines {a} to {b} of {slabel} ({n} line{'s' if n != 1 else ''}) {where}; they are now lines {first} to "
             f"{first + n - 1} there." + (f" They were removed from {slabel}." if move else "") + " The change is in the working copy only.")
