@@ -106,6 +106,27 @@ def _event(kind, **d):
     return "data: " + json.dumps({"type": kind, **d}, ensure_ascii=False) + "\n\n"
 
 
+def assistant_status():
+    """-> {"state", "tokens", "used", "ctx", "why"}. state is the Thinking tab's word: idle, reading prompt, thinking,
+    answering, generating, waiting for its turn or not loaded. tokens: made in the call running now."""
+    import ui_think
+    s = ui_think.slots("pa")
+    if not s.get("up"):
+        return {"state": "not loaded", "tokens": 0, "used": 0, "ctx": 0, "why": ""}
+    kind = ""
+    for p in ui_think._files()[-2:][::-1]:   # the kind of its newest log line, as the Thinking tab reads it
+        recs = ui_think._records(p, "pa")
+        if recs:
+            kind = recs[-1].get("k") if recs[-1].get("k") in ("r", "o") else ""
+            break
+    if s.get("busy"):
+        state = ("thinking" if kind == "r" else "answering" if kind == "o" else "generating") if s.get("decoded") else "reading prompt"
+    else:
+        state = "waiting for its turn" if s.get("wait") else "idle"
+    return {"state": state, "tokens": int(s.get("decoded") or 0) if s.get("busy") else 0, "used": int(s.get("used") or 0),
+            "ctx": int(s.get("ctx") or 0), "why": s.get("why", "") if state == "waiting for its turn" else ""}
+
+
 def register(app, authed):
     router = APIRouter()
 
@@ -126,6 +147,13 @@ def register(app, authed):
     def version(request: Request):
         need(request)
         return term.version()
+
+    @router.get("/api/term/status")
+    def status(request: Request):
+        """The Assistant's state for the CLI's status line, in the Thinking tab's words. Asks only the Assistant's server
+        (/api/think/stats asks every model's, too heavy to call every 2 seconds)."""
+        need(request)
+        return assistant_status()
 
     @router.get("/api/term/allow")
     def allow(request: Request):

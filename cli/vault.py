@@ -30,8 +30,15 @@ from pathlib import Path
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.patch_stdout import patch_stdout
-from rich.console import Console
+from prompt_toolkit.output import ColorDepth
+from prompt_toolkit.styles import Style
+from rich.cells import cell_len
+from rich.console import Console, Group
+from rich.markdown import Markdown
 from rich.markup import escape
+from rich.panel import Panel
+from rich.text import Text
+from rich.theme import Theme
 
 CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "memory-vault"
 CONFIG, SESSION = CONF / "config.json", CONF / "session"
@@ -40,11 +47,52 @@ VERSION = SELF.parent / "version.json"   # {"commit", "repo"}: written by instal
 REPO = "Brooklyn377/Memory-Vault"
 LIMIT, LIMIT_MIN, LIMIT_MAX = 30000, 2000, 200000
 
-console = Console(force_terminal=True, highlight=False)
+# The web app's themes (ui_nav.THEME_CSS): accent, muted and warning colours. Only text is coloured: the terminal's own
+# background is never painted. code: the highlighting of code blocks in replies, for a dark or a light page.
+THEMES = {
+    "white": {"acc": "#2f6fed", "mut": "#677084", "warn": "#c2410c", "code": "ansi_light"},
+    "blue": {"acc": "#6d9cff", "mut": "#98a2b5", "warn": "#fb923c", "code": "ansi_dark"},
+    "purple": {"acc": "#8508bf", "mut": "#a8a8a8", "warn": "#fb923c", "code": "ansi_dark"},
+    "candy": {"acc": "#3273dc", "mut": "#424242", "warn": "#b93a0b", "code": "ansi_light"},
+}
+THEME = "purple"
+C = dict(THEMES[THEME])
+console = None
+
+
+def set_theme(name):
+    """Colours for everything printed from now on (rich) and for the prompt and status line (prompt_toolkit)."""
+    global console
+    C.clear()
+    C.update(THEMES.get(name) or THEMES[THEME])
+    a, m = C["acc"], C["mut"]
+    console = Console(force_terminal=True, highlight=False, theme=Theme({   # Markdown in replies, without backgrounds
+        "markdown.code": f"bold {a}", "markdown.code_block": "none", "markdown.block_quote": m, "markdown.hr": m,
+        "markdown.list": a, "markdown.item.number": a, "markdown.h1": f"bold underline {a}", "markdown.h1.border": a,
+        "markdown.h2": f"bold {a}", "markdown.h3": f"bold {a}", "markdown.h4": f"italic {a}", "markdown.link": a,
+        "markdown.link_url": f"underline {m}", "markdown.table.border": m, "markdown.table.header": f"bold {a}"}))
+
+
+set_theme(THEME)
+
+
+def _style(style):
+    """red and yellow are the theme's warning colour, dim its muted one."""
+    return " ".join({"red": C["warn"], "yellow": C["warn"], "dim": C["mut"]}.get(w, w) for w in style.split()) or None
 
 
 def say(text, style=""):
-    console.print(escape(str(text)), style=style or None)
+    console.print(escape(str(text)), style=_style(style))
+
+
+LOGO = """\
+ ██╗   ██╗ █████╗ ██╗   ██╗██╗  ████████╗
+ ██║   ██║██╔══██╗██║   ██║██║  ╚══██╔══╝
+ ██║   ██║███████║██║   ██║██║     ██║
+ ╚██╗ ██╔╝██╔══██║██║   ██║██║     ██║
+  ╚████╔╝ ██║  ██║╚██████╔╝███████╗██║
+   ╚═══╝  ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝"""
+STATUS_EVERY = 2   # seconds between looks at the Assistant's state
 
 
 # ---------- config ----------
@@ -487,6 +535,7 @@ HELP = [
     ("/allow", "the allow list; /allow add <command>, /allow remove <command>"),
     ("/limit <characters>", "output the Assistant gets per command"),
     ("/thinking_show on|off", "show or hide the model's thinking here (it thinks either way)"),
+    ("/theme white|blue|purple|candy", "the colours, like the web app's themes"),
     ("/server", "change the server's address"),
     ("/quit", "leave (Ctrl-D does too)"),
 ]
@@ -504,7 +553,11 @@ class App:
         self.session = secrets.token_hex(8)   # this window: a command it started is known as its own after a reconnect
         self.shell = None
         self.session_allow = []   # "this session" answers: gone when this window closes
-        self.prompt = PromptSession()
+        set_theme(self.cfg.get("theme", THEME))
+        self.status = None   # the Assistant's state from /api/term/status, for the line under the input
+        depth = ColorDepth.TRUE_COLOR if os.environ.get("COLORTERM") in ("truecolor", "24bit") else None
+        self.prompt = PromptSession(bottom_toolbar=self.toolbar, refresh_interval=0.5, style=self.pt_style(),
+                                    color_depth=depth)
         self.secret = PromptSession()
         self.events = None
         self.jobs = None
@@ -512,9 +565,61 @@ class App:
         self.stops = {}     # (mid, n) -> Event of the command running or waiting
         self.printed = {}   # message id -> what of it is on screen
         self.listed = []    # the chat ids /chats showed, by number
+        self.titles = {}    # chat id -> title, for the welcome box after /switch
         self.stream_gen = 0
         self.think_buf = ""
         self.typing = False
+
+    # --- the look: welcome, status line, colours ---
+    def pt_style(self):
+        a, m = C["acc"], C["mut"]
+        return Style.from_dict({"mark": f"bold {a}", "bottom-toolbar": f"noreverse {a}", "bottom-toolbar.text": a,
+                                "why": m})
+
+    def toolbar(self):
+        """The line under the input: the Assistant's state, this call's tokens, its context."""
+        s = self.status
+        if not s:
+            return ""
+        if s.get("unreached"):
+            return [("class:why", "Assistant: no status (server not reached)")]
+        if s["state"] == "not loaded":
+            return "Assistant: not loaded"
+        if s["state"] == "waiting for its turn" and s.get("why"):
+            return [("", "Assistant: waiting for its turn · "), ("class:why", s["why"])]
+        return f"Assistant: {s['state']} · {s['tokens']:,} tokens · context {s['used']:,} / {s['ctx']:,}"
+
+    def _status_thread(self):
+        while True:
+            try:
+                self.status = self.api.call("GET", "/api/term/status", timeout=5)
+            except (LoginNeeded, ServerError):
+                self.status = None   # the stream asks for the login; a server without this endpoint shows no line
+            except Exception:
+                self.status = {"unreached": True}
+            time.sleep(STATUS_EVERY)
+
+    def welcome(self, chat):
+        """Clears the screen, shows the logo and the box, then moves to the bottom: the input stays there."""
+        a, m = C["acc"], C["mut"]
+        console.clear()
+        wide = console.size.width >= max(cell_len(x) for x in LOGO.splitlines())
+        try:
+            commit = (json.loads(VERSION.read_text()).get("commit") or "")[:7]
+        except (OSError, ValueError):
+            commit = ""
+        body = Text()
+        for label, value in (("Server", self.cfg.get("server", "")), ("Device", self.cfg.get("device", "")), ("Chat", chat)):
+            body.append(f"{label:<9}", style=m)
+            body.append(f"{value}\n")
+        body.append("\n/help commands · /chats your chats\nCtrl-C stops a command · Ctrl-D leaves", style=m)
+        box = Panel(body, title=Text("Memory-Vault CLI" + (f" · {commit}" if commit else ""), style=f"bold {a}"),
+                    title_align="left", border_style=a, expand=False)
+        shown = Group(Text(LOGO if wide else "VAULT", style=f"bold {a}"), box)
+        used = len(console.render_lines(shown, console.options, pad=False))
+        console.print(shown)
+        console.file.write("\n" * max(0, console.size.height - used - 2))   # 2: the input and the status line
+        console.file.flush()
 
     # --- setup ---
     async def ask(self, text, default="", password=False):
@@ -689,7 +794,10 @@ class App:
             if self.think_buf:
                 say(self.think_buf, "dim italic")
                 self.think_buf = ""
-            say(m["reply"], "red" if st == "error" else "yellow" if st == "stopped" else "")
+            if st == "replied":
+                console.print(Markdown(m["reply"], code_theme=C["code"]))
+            else:
+                say(m["reply"], "red" if st == "error" else "yellow")
             if m.get("web"):
                 for w in m["web"]:
                     say(f"  web: {w.get('url') or w.get('query')}", "dim")
@@ -755,7 +863,7 @@ class App:
             except (NotImplementedError, RuntimeError):
                 pass
             try:
-                r = await asyncio.to_thread(self.shell.run, command, lambda t: console.print(escape(t), end="", style="dim"),
+                r = await asyncio.to_thread(self.shell.run, command, lambda t: console.print(escape(t), end="", style=_style("dim")),
                                             ask, stop)
             finally:
                 try:
@@ -790,22 +898,28 @@ class App:
         rest = rest.strip()
         if word == "/help":
             for c, d in HELP:
-                say(f"{c:<24} {d}")
+                say(f"{c:<31} {d}")
         elif word == "/chats":
             chats = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
             self.listed = [c["id"] for c in chats]
+            self.titles.update({c["id"]: c["title"] for c in chats})
             for i, c in enumerate(chats, 1):
                 say(f"{i:>3}. {c['title']}" + ("  (terminal)" if c.get("terminal") else "") + f"  [{c['id']}]",
                     "bold" if c["id"] == self.chat else "")
         elif word == "/new":
-            self.chat = "new"
+            self.chat, self.printed = "new", {}
+            self.welcome("new terminal chat")
             self.open_stream()
         elif word == "/switch":
             cid = self.listed[int(rest) - 1] if rest.isdigit() and 0 < int(rest) <= len(self.listed) else rest
             if not cid:
                 say("Give a chat: its number from /chats, or its id.", "yellow")
                 return
+            if cid not in self.titles:
+                chats = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
+                self.titles.update({c["id"]: c["title"] for c in chats})
             self.chat, self.printed = cid, {}
+            self.welcome(self.titles.get(cid, cid))
             self.open_stream()
         elif word == "/stop":
             msgs = (await asyncio.to_thread(self.api.call, "GET", "/api/chat?chat=" + urllib.parse.quote(self.chat)))["messages"]
@@ -856,6 +970,16 @@ class App:
             self.cfg["thinking_show"] = rest == "on"
             save_config(self.cfg)
             say("Thinking shown." if rest == "on" else "Thinking hidden. It is still on the Thinking tab.")
+        elif word == "/theme":
+            if rest:
+                if rest not in THEMES:
+                    say("/theme white, blue, purple or candy", "yellow")
+                    return
+                self.cfg["theme"] = rest
+                save_config(self.cfg)
+                set_theme(rest)
+                self.prompt.style = self.pt_style()
+            say(f"Colours: {self.cfg.get('theme', THEME)}.")
         elif word == "/server":
             self.cfg["server"] = await self.ask("Server address (like http://10.10.0.5:8000): ", self.cfg.get("server", ""))
             save_config(self.cfg)
@@ -878,7 +1002,8 @@ class App:
         self.events, self.jobs = asyncio.Queue(), asyncio.Queue()
         with patch_stdout(raw=True):
             await self.setup()
-            say("Type a message, or /help for the commands.", "dim")
+            threading.Thread(target=self._status_thread, daemon=True).start()
+            self.welcome("new terminal chat")
             asyncio.get_running_loop().create_task(self.handle_events())
             draft = ""
             while True:
@@ -894,7 +1019,7 @@ class App:
                         say(e, "red")
                 try:
                     self.typing = True
-                    text = (await self.prompt.prompt_async("› ", default=draft)).strip()
+                    text = (await self.prompt.prompt_async([("class:mark", "› ")], default=draft)).strip()
                     draft = ""
                 except Interrupt:
                     draft = self.prompt.default_buffer.text
