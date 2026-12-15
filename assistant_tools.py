@@ -199,7 +199,8 @@ class _PerAnswer(MutableMapping):
     def _d(self):
         d = getattr(self._t, "d", None)
         if d is None:
-            d = self._t.d = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None, "who": "pa"}
+            d = self._t.d = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None, "who": "pa",
+                             "wait": None}
         return d
 
     def __getitem__(self, k):
@@ -220,11 +221,12 @@ class _PerAnswer(MutableMapping):
 
 CHAT = _PerAnswer()   # the chat message being answered:
 # its id (so a proposed change records where it came from), the chat it is in (its to-do list), the web looked at so far, and for a sandbox command: cancel() says the
-# answer was stopped or deleted, show() tells the chat page what is running; who: "pa" the Assistant or "hp" the Helper answers it
+# answer was stopped or deleted, show() tells the chat page what is running; who: "pa" the Assistant or "hp" the Helper answers it;
+# wait(bool) tells the chat page a terminal chat's answer waits for its CLI
 
 
-def start_message(mid, cancel=None, show=None, chat="", who="pa"):
-    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who)
+def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None):
+    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait)
 
 
 def _web_ready():
@@ -337,6 +339,8 @@ TOOLS = {"search": do_search,
          "delete": lambda a: sandbox.delete(a.get("path"), a.get("why"), CHAT),
          "rename": lambda a: sandbox.rename(a.get("from"), a.get("to")),
          "run": lambda a: sandbox.run(a.get("repo"), a.get("command"), a.get("hosts"), CHAT),
+         # a terminal chat's shell on the device of its CLI (term.py); only offered in terminal chats
+         "shell": lambda a: __import__("term").shell(a.get("command"), CHAT),
          "status": lambda a: sandbox.status(a.get("repo")),
          "reset": lambda a: sandbox.reset(a.get("path"), a.get("why"), CHAT),
          "propose": lambda a: sandbox.propose(a.get("paths") or a.get("path"), a.get("why"), CHAT["id"])}

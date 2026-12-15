@@ -45,6 +45,7 @@ REG = [
     ("curator_format", "cur", "Note review: answer format", "Closes every note-review prompt. Keep the JSON format.", None, None),
     ("map_pass", "cur", "Map pass", "Reads the whole vault and proposes links and hub notes.", "mapper", "SYS"),
     ("assistant_chat", "pa", "Chat answer", "Answers your plain chat messages.", "ui_chat", "ASSIST_SYS"),
+    ("assistant_term", "pa", "Terminal answer", "Answers your messages in terminal chats (the CLI).", "ui_chat", "TERM_SYS"),
     ("helper_job", "hp", "Helper job", "Does one job for the Assistant.", "helper", "JOB_SYS"),
     ("helper_memory", "hp", "Chat memory", "Folds each finished message into the chat's summary.", "helper", "MEMORY_SYS"),
 ]

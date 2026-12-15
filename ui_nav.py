@@ -85,7 +85,7 @@ textarea{resize:none;overflow-y:auto}
    if(!d.chats.length)dl.textContent="No chats yet.";
    d.chats.forEach(function(c){var row=document.createElement("div");row.className="crow";
     var a=document.createElement("a");a.href="/chat#"+encodeURIComponent(c.id);
-    a.append(c.title||"Chat");var sm=document.createElement("small");sm.textContent=day(c.last)+" · "+c.count+(c.count===1?" message":" messages");a.append(sm);
+    a.append(c.title||"Chat");var sm=document.createElement("small");sm.textContent=day(c.last)+" · "+c.count+(c.count===1?" message":" messages")+(c.terminal?" · terminal":"");a.append(sm);
     if(here()===c.id)a.classList.add("on");
     var dots=document.createElement("button");dots.className="cm";dots.setAttribute("aria-label","Chat options");dots.textContent="⋮";
     var act=document.createElement("div");act.className="cact";act.hidden=true;

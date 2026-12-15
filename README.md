@@ -298,6 +298,13 @@ in the same format as an imported chat, so the Sweeper reads it and the notes ca
   `/etc/memory-agent/git/` and are never shown again or sent to a model. Nothing is pushed except a change you
   approved on an Ask card, and only to a server marked read and write.
 
+## Terminal (CLI)
+Chat with the Assistant from a terminal on your own devices, with a shell it can use there. Install it with one line:
+```
+curl -fsSL https://raw.githubusercontent.com/Brooklyn377/Memory-Vault/main/cli/install.sh | bash
+```
+Then run `vault`. It asks for the server's address and your login once. Commands on the allow list run at once; anything else waits for you to allow or deny it. Type /help for the commands.
+
 ## Optional: the Helper
 A small fifth model that works for the Assistant on a server of its own, for example an old 4 GB card in a separate container with the model runner. It works outside the turns: it never waits for another model and never makes one wait. Choose its external server on its card; a server another model uses is refused.
 

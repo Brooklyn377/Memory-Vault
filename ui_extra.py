@@ -277,6 +277,8 @@ def register(app, authed):
     ui_settings.register(app, authed)
     import ui_chat
     ui_chat.register(app, authed)
+    import ui_term   # the CLI's endpoints (cli/vault.py)
+    ui_term.register(app, authed)
 
 
 PAGE = r"""<!doctype html>

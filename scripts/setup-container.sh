@@ -115,6 +115,7 @@ for f in requirements.txt requirements.lock config.example.yaml; do
     run install -m 644 "$SRC/$f" "$APP/$f"
 done
 run install -m 644 "$SRC"/systemd/*.service "$APP/systemd/"
+run install -D -m 644 "$SRC/cli/vault.py" "$APP/cli/vault.py"   # the CLI a CLI on your devices updates to (term.version)
 [[ -x "$APP/venv/bin/python" ]] || run python3 -m venv "$APP/venv"
 run "$APP/venv/bin/pip" install -q --disable-pip-version-check -r "$APP/requirements.lock"
 run "$APP/venv/bin/python" -m py_compile "$APP"/*.py
