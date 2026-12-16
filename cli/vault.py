@@ -375,6 +375,7 @@ def check(command, allow):
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]")
 ASK_PASSWORD = re.compile(r"(?i)(password|passphrase|pin)[^\n]*:\s*$")
 ASK_QUESTION = re.compile(r"(?i)\((yes/no[^)]*|y/n)\)\??\s*:?\s*$")
+ASK_USER = re.compile(r"(?i)username for '[^'\n]*':\s*$")   # git over http asks this before the password
 QUIET = 1.5   # seconds without output before a bare end marker is typed (after ssh, pct enter, exit, or a stopped command)
 
 
@@ -499,7 +500,8 @@ class Shell:
                 continue
             quiet = time.time() - last
             tail = self._clean(out).rsplit("\n", 1)[-1]
-            if quiet >= 0.3 and tail.strip() and (ASK_PASSWORD.search(tail) or ASK_QUESTION.search(tail)):
+            if quiet >= 0.3 and tail.strip() and (ASK_PASSWORD.search(tail) or ASK_QUESTION.search(tail)
+                                                       or ASK_USER.search(tail)):
                 kind = "password" if ASK_PASSWORD.search(tail) else "question"
                 if len(clean) > shown:
                     show(clean[shown:] + "\n")
