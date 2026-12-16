@@ -77,8 +77,9 @@ set_theme(THEME)
 
 
 def _style(style):
-    """red and yellow are the theme's warning colour, dim its muted one."""
-    return " ".join({"red": C["warn"], "yellow": C["warn"], "dim": C["mut"]}.get(w, w) for w in style.split()) or None
+    """red and yellow are the theme's warning colour, dim its muted one, acc its accent (thinking)."""
+    return " ".join({"red": C["warn"], "yellow": C["warn"], "dim": C["mut"], "acc": C["acc"]}.get(w, w)
+                    for w in style.split()) or None
 
 
 def say(text, style=""):
@@ -750,7 +751,7 @@ class App:
                     self.think_buf += ev.get("text", "")
                     while "\n" in self.think_buf:
                         line, self.think_buf = self.think_buf.split("\n", 1)
-                        say(line, "dim italic")
+                        say(line, "acc")
             elif kind == "shell":
                 k = (ev["mid"], ev["n"])
                 if k not in self.done and k not in self.stops:
@@ -792,7 +793,7 @@ class App:
         if m.get("reply") and not p["reply"] and st in ("replied", "error", "stopped"):
             p["reply"] = True
             if self.think_buf:
-                say(self.think_buf, "dim italic")
+                say(self.think_buf, "acc")
                 self.think_buf = ""
             if st == "replied":
                 console.print(Markdown(m["reply"], code_theme=C["code"]))

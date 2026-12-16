@@ -133,7 +133,8 @@ TERM_SYS = (
     "result says where the shell is now. Commands on the person's allow list run at once; anything else waits until the "
     "person allows or denies it in their terminal. A denied command did not run: do not run it again. A command runs until "
     "it ends or the person stops it: never start one that does not end by itself (tail -f, journalctl -f, top without -b, "
-    "watch, or an editor such as nano or vim). Passwords are typed by the person, never by you. Output over {SHELL_CHARS} "
+    "watch, or an editor such as nano or vim). Passwords are typed by the person, never by you. So that they can, never "
+    "use ssh -o BatchMode=yes: it makes ssh fail instead of asking for the password. Output over {SHELL_CHARS} "
     "characters is cut to its last {SHELL_CHARS} and nothing more is kept: run the command again narrowed with grep, head "
     "or tail.\n\n"
     'NOTES: search {"text":"<words>","where":"all|notes|raw|inbox|vault"} finds files in the person\'s notes; open '
