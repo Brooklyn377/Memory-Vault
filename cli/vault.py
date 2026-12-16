@@ -623,7 +623,8 @@ class App:
             if isinstance(c, FloatContainer):
                 c.floats = [f for f in c.floats if not isinstance(f.content, (CompletionsMenu, MultiColumnCompletionsMenu))]   # 0: the input stays at the bottom
         self.chat_cache = (0.0, [])
-        self.last_sug = None   # the suggestions last shown, kept while the next ones are worked out   # (when read, terminal chats) for the menu
+        self.last_sug = None   # the suggestions last shown, kept while the next ones are worked out
+        self.in_main = False   # the message input (lines above and below it), not a card's question   # (when read, terminal chats) for the menu
         self.secret = PromptSession()
         self.events = None
         self.jobs = None
@@ -640,7 +641,7 @@ class App:
     def pt_style(self):
         a, m = C["acc"], C["mut"]
         return Style.from_dict({"mark": f"bold {a}", "bottom-toolbar": f"noreverse {a}", "bottom-toolbar.text": a,
-                                "why": m, "opt": m, "pick": f"bold underline {a}"})
+                                "why": m, "opt": m, "pick": f"bold underline {a}", "rule": f"noinherit {m}"})
 
     def terminal_chats(self, fresh=True):
         """Your terminal chats from every device, the newest first. fresh=False (the menu): read again after 5 seconds."""
@@ -690,7 +691,23 @@ class App:
         self.last_sug = out
         return out
 
+    def rule(self):
+        """A grey line across the screen: above and below your input, so your messages stand apart from the replies."""
+        try:
+            width = self.prompt.app.output.get_size().columns
+        except Exception:
+            width = console.size.width
+        return "─" * max(1, width)
+
     def toolbar(self):
+        """Under the input: while you type a message, a line closing the input, then the status line."""
+        line = self.status_line()
+        if not self.in_main:
+            return line
+        parts = [("", line)] if isinstance(line, str) else list(line)
+        return [("class:rule", self.rule())] + ([("", "\n")] + parts if line else [])
+
+    def status_line(self):
         """The line under the input: the suggestions while you type a /command, else the Assistant's state, this call's
         tokens, its context."""
         try:
@@ -739,7 +756,7 @@ class App:
         shown = Group(Text(LOGO if wide else "VAULT", style=f"bold {a}"), box)
         used = len(console.render_lines(shown, console.options, pad=False))
         console.print(shown)
-        console.file.write("\n" * max(0, console.size.height - used - 2))   # 2: the input and the status line
+        console.file.write("\n" * max(0, console.size.height - used - 4))   # 4: the input between its lines, the status line
         console.file.flush()
 
     # --- setup ---
@@ -1171,9 +1188,11 @@ class App:
                 try:
                     self.typing = True
                     menu = draft == "/switch "   # /switch on its own: open with the menu of chats
+                    self.in_main = True
                     text = (await self.prompt.prompt_async(
-                        [("class:mark", "› ")], default=draft,
+                        lambda: [("class:rule", self.rule() + "\n"), ("class:mark", "› ")], default=draft,
                         pre_run=(lambda: self.prompt.app.current_buffer.start_completion()) if menu else None)).strip()
+                    console.print(self.rule(), style=C["mut"], soft_wrap=True)   # your message stays between two lines
                     draft = ""
                 except Interrupt:
                     draft = self.prompt.default_buffer.text
@@ -1185,6 +1204,7 @@ class App:
                     break
                 finally:
                     self.typing = False
+                    self.in_main = False
                 if not text:
                     continue
                 if text == "/switch":
