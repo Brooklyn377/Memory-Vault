@@ -296,10 +296,11 @@ def chats_tool(a):
     import ui_chat
     cid = str(a.get("id") or "").strip()
     if not cid:
-        rows = ui_chat.chats(True)
+        rows = [c for c in ui_chat.chats(True) if not c["terminal"]]   # terminal chats belong to the CLI only
         return "\n".join(f"- {c['id']}: {c['title']}{' (archived)' if c['archived'] else ''} ({c['count']} message{'s' if c['count'] != 1 else ''}, last {c['last'][:8]})"
                          for c in rows) or "No chats yet."
-    msgs = [m for m in ui_chat._all() if ui_chat.chat_of(m) == cid and m.get("reply")]
+    terminal = any(c["id"] == cid and c["terminal"] for c in ui_chat.chats(True))
+    msgs = [] if terminal else [m for m in ui_chat._all() if ui_chat.chat_of(m) == cid and m.get("reply")]
     if not msgs:
         raise ValueError(f"there is no chat {cid}, or it has no replies yet: list your chats first")
     return "\n\n".join(f"[{m['id']}] YOU: {m['text']}\nASSISTANT: {m['reply']}" for m in msgs)

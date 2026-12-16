@@ -645,7 +645,7 @@ class App:
         at, got = self.chat_cache
         if fresh or time.time() - at > 5:
             try:
-                got = [c for c in self.api.call("GET", "/api/chat/list")["chats"] if c.get("terminal")]
+                got = [c for c in self.api.call("GET", "/api/chat/list?terminal=1")["chats"] if c.get("terminal")]
             except Exception:
                 if fresh:
                     raise
@@ -1037,12 +1037,11 @@ class App:
             if not cid:
                 say("Give a chat: its number from /chats, or its id.", "yellow")
                 return
-            every = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
-            web = {c["id"] for c in every if not c.get("terminal")}
-            if cid in web:
+            web = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
+            if cid in {c["id"] for c in web if not c.get("terminal")}:
                 say("That is a web chat: open it in the web app. vault opens terminal chats only.", "yellow")
                 return
-            self.titles.update({c["id"]: c["title"] for c in every})
+            await asyncio.to_thread(self.terminal_chats)   # for the title in the box
             self.chat, self.printed = cid, {}
             self.welcome(self.titles.get(cid, cid))
             self.open_stream()

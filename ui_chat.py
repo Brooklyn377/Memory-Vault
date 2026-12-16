@@ -1415,9 +1415,10 @@ def register(app, authed):
                 "terminal": str(_meta().get(chat, {}).get("terminal") or "") if chat else ""}
 
     @router.get("/api/chat/list")
-    def chat_chats(request: Request):
+    def chat_chats(request: Request, terminal: int = 0):
+        """Web chats only; terminal=1: terminal chats only (the CLI's list). The two lists never mix."""
         need(request)
-        return {"chats": chats()}
+        return {"chats": [c for c in chats() if bool(c["terminal"]) == bool(terminal)]}
 
     @router.post("/api/chat/chat")
     async def chat_change(request: Request):
