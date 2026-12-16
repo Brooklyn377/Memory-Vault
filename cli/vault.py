@@ -539,6 +539,7 @@ HELP = [
     ("/stop", "stop the answer being written"),
     ("/todo", "this chat's to-do list; /todo add <text>, /todo done <n>, /todo delete <n>"),
     ("/allow", "the allow list; /allow add <command>, /allow remove <command>"),
+    ("/memory", "what the Assistant remembers; /memory show <n>, /memory delete <n>"),
     ("/limit <characters>", "output the Assistant gets per command"),
     ("/thinking_show on|off", "show or hide the model's thinking here (it thinks either way)"),
     ("/theme white|blue|purple|candy", "the colours, like the web app's themes"),
@@ -565,7 +566,8 @@ class Suggest(Completer):
     """Suggestions, shown on the status line: after / the commands, then the values a command takes, and after /switch
     your terminal chats by title. Runs in a thread (ThreadedCompleter), so reading the chat list never stops your typing."""
     VALUES = {"/theme": list(THEMES), "/thinking_show": ["on", "off"], "/todo": ["add", "done", "delete"],
-              "/allow": ["add", "remove"]}
+              "/allow": ["add", "remove"],
+              "/memory": ["show", "delete"]}
 
     def __init__(self, app):
         self.app = app
@@ -1076,6 +1078,31 @@ class App:
                 say(f"  {e}")
             for e in self.session_allow:
                 say(f"  {e}  (this session)", "dim")
+        elif word == "/memory":
+            sub, _, arg = rest.partition(" ")
+            mems = (await asyncio.to_thread(self.api.call, "GET", "/api/memory"))["memories"]
+            if sub in ("show", "delete"):
+                arg = arg.strip()
+                if not (arg.isdigit() and 0 < int(arg) <= len(mems)):
+                    say(f"There is no memory number {arg}: /memory lists them.", "yellow")
+                    return
+                m = mems[int(arg) - 1]
+                if sub == "show":
+                    line = Text(m["name"] + "  ", style="bold")
+                    line.append(m["description"], style=C["mut"])
+                    console.print(line)
+                    say(m["text"])
+                else:
+                    r = await asyncio.to_thread(self.api.call, "POST", "/api/memory", {"do": "delete", "name": m["name"]})
+                    say(r["said"])
+                return
+            if not mems:
+                say("No memories yet.", "dim")
+            wide = max((len(m["name"]) for m in mems), default=0)
+            for i, m in enumerate(mems, 1):
+                line = Text(f"{i:>3}. {m['name']:<{wide}}   ")
+                line.append(m["description"], style=C["mut"])
+                console.print(line)
         elif word == "/limit":
             if rest:
                 n = int(rest.replace(",", "")) if rest.replace(",", "").isdigit() else 0

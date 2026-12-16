@@ -133,7 +133,7 @@ def register(app, authed):
         if not authed(request):
             return RedirectResponse("/login")
         import ui_server, ui_account, ui_curator, ui_servers, ui_prompts, power, ui_tuning, ui_git, ui_update, ui_web, ui_sandbox, ui_chats, ui_groups, ui_tagcolors
-        return ui_extra.PAGE.replace("__BODY__", HTML + ui_server.HTML + ui_curator.HTML + ui_prompts.HTML + ui_git.HTML + ui_web.HTML + ui_servers.HTML + ui_groups.HTML + ui_account.HTML + ui_tuning.HTML + ui_sandbox.HTML + ui_chats.HTML + power.HTML + ui_tagcolors.HTML + ui_update.HTML + LOOK).replace("__ACTIVE__", "settings")
+        return ui_extra.PAGE.replace("__BODY__", HTML + ui_server.HTML + ui_curator.HTML + ui_prompts.HTML + ui_git.HTML + ui_web.HTML + ui_servers.HTML + ui_groups.HTML + ui_account.HTML + ui_tuning.HTML + ui_sandbox.HTML + power.HTML + ui_tagcolors.HTML + ui_update.HTML + LOOK).replace("__ACTIVE__", "settings")
 
     import downloads
     downloads.register(app, authed)
@@ -202,12 +202,12 @@ body.setpage main button{padding:6px 12px;border-radius:8px;font-size:14px}
 <script>
 (function(){
 document.body.classList.add("setpage");
-// The groups, in the order shown, and which of the page's blocks each holds. The Chats section is drawn by its own
-// script next to the model cards a moment after the page opens: tidy() moves it into its group. The prompts have no group:
+// The groups, in the order shown, and which of the page's blocks each holds. (The Chats card is on the Assistant page,
+// ui_assistant.py.) The prompts have no group:
 // each model's prompts card is moved into a Prompts dropdown on that model's own card (power.py), and the block they
 // start in stays hidden so they do not show at the bottom first. Limits have no group either: each model's limits go into
-// its own card (ui_tuning.py), and the Assistant's are in the Chats section.
-const GROUPS=[["Models",["mm","sp","cu"]],["Servers",["sv","srv","grp"]],["Chats",[]],["Git servers",["gitsv"]],
+// its own card (ui_tuning.py), and the Assistant's are in the Chats card on the Assistant page.
+const GROUPS=[["Models",["mm","sp","cu"]],["Servers",["sv","srv","grp"]],["Git servers",["gitsv"]],
  ["Account",["ac","tc"]],["Updates",["upd"]]];
 const main=$("main"),idx=h("div",{id:"sidx","aria-label":"Sections of this page"}),box={};
 const secs=GROUPS.map(function(g){
@@ -219,7 +219,6 @@ main.prepend(h("h1",{id:"stitle"},"Settings"),idx,...secs);
 function tidy(){
  document.querySelectorAll("main .card").forEach(function(c){
   const t=c.querySelector(":scope>h3"),g=c.closest(".sgrp");
-  if(t&&t.textContent.trim()==="Chats"&&g!==box["Chats"]){box["Chats"].append(c);return}
   // a section named like its group does not say the name twice
   if(t&&g&&!t.hidden&&t.textContent.trim()===g.querySelector(":scope>h2").textContent)t.hidden=true});
  secs.forEach(function(s){s.classList.toggle("none",!s.querySelector(".card"))})}
@@ -230,7 +229,8 @@ tidy();
 </script>
 """
 
-HTML = r"""
+# The form rows and the warning pop-up: also used by the Assistant page (ui_assistant.py).
+SHARED = r"""
 <style>
 .fld{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0}
 .fld.off{opacity:.4}
@@ -243,12 +243,7 @@ input,select{background:var(--bg);color:var(--ink);border:1px solid var(--line);
 #ac input{display:block;width:100%;margin:0 0 12px}
 #ac button{display:block;margin-top:4px}
 </style>
-<div id="sp"></div>
 <script>
-const NAMES={qwen:"Sweeper: sweep and ask",gpt:"Reviewer: review and chat",cur:"Curator: curate",pa:"Assistant: chat and jobs",hp:"Helper: jobs for the Assistant and chat memory"};
-const LAB={sweep:"Sweep",ask:"Ask",review:"Review",chat:"Chat",curate:"Curate",job:"Job",memory:"Memory"};
-function num(v,step){const e=h("input",{type:"number"});e.value=v;if(step)e.step=step;return e}
-function fld(label,el,off){return h("div",{class:"fld"+(off?" off":"")},h("label",{},label),el)}
 // Warning popup listing settings that may not be safe. With a yes label it asks (true: go ahead); without, it informs.
 window.warnPop=function(title,items,yes,no){return new Promise(res=>{
  const ov=h("div",{style:"position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.6);z-index:60;display:flex;align-items:center;justify-content:center;padding:16px"});
@@ -257,6 +252,16 @@ window.warnPop=function(title,items,yes,no){return new Promise(res=>{
  ov.append(h("div",{class:"card pop",style:"max-width:520px;width:100%;max-height:90vh;overflow:auto"},h("h3",{},"⚠ "+title),
   h("ul",{style:"margin:0 0 12px;padding-left:18px"},...items.map(t=>h("li",{class:"mut",style:"margin-bottom:6px"},t))),...btns));
  document.body.append(ov)})};
+</script>
+"""
+
+HTML = SHARED + r"""
+<div id="sp"></div>
+<script>
+const NAMES={qwen:"Sweeper: sweep and ask",gpt:"Reviewer: review and chat",cur:"Curator: curate",pa:"Assistant: chat and jobs",hp:"Helper: jobs for the Assistant and chat memory"};
+const LAB={sweep:"Sweep",ask:"Ask",review:"Review",chat:"Chat",curate:"Curate",job:"Job",memory:"Memory"};
+function num(v,step){const e=h("input",{type:"number"});e.value=v;if(step)e.step=step;return e}
+function fld(label,el,off){return h("div",{class:"fld"+(off?" off":"")},h("label",{},label),el)}
 // After a settings change: tasks that failed earlier (often because a limit was too small) can go again now.
 window.offerRetry=async function(){try{
  const d=await api("/api/failed");if(!d.items.length)return;

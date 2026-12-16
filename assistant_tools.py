@@ -200,7 +200,7 @@ class _PerAnswer(MutableMapping):
         d = getattr(self._t, "d", None)
         if d is None:
             d = self._t.d = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None, "who": "pa",
-                             "wait": None}
+                             "wait": None, "remember": None}
         return d
 
     def __getitem__(self, k):
@@ -225,8 +225,32 @@ CHAT = _PerAnswer()   # the chat message being answered:
 # wait(bool) tells the chat page a terminal chat's answer waits for its CLI
 
 
-def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None):
-    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait)
+def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None, remember=None):
+    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait, remember=remember)
+
+
+def _memory_change(do, a):
+    """memory_save, memory_edit or memory_delete: the Helper may not; each change is recorded on the message (remember)
+    and shown under the answer by the code."""
+    import memory
+    if CHAT.get("who") == "hp":
+        raise ValueError(memory.HP_REFUSED)
+    name = str(a.get("name") or "").strip()
+    if do == "save":
+        out = memory.save(name, a.get("description"), a.get("text"))
+        line = f"Saved to memory: {name} — {str(a.get('description')).strip()}"
+    elif do == "edit":
+        out = memory.edit(name, a.get("old"), a.get("new"))
+        line = f"Changed in memory: {name}"
+    else:
+        why = " ".join(str(a.get("why") or "").split())
+        if not why:
+            raise ValueError('say in "why" why this memory is wrong or no longer true.')
+        out = memory.delete(name)
+        line = f"Removed from memory: {name} ({why.rstrip('.')})"
+    if CHAT.get("remember"):
+        CHAT["remember"](line)
+    return out
 
 
 def _web_ready():
@@ -344,7 +368,13 @@ TOOLS = {"search": do_search,
          "shell": lambda a: __import__("term").shell(a.get("command"), CHAT),
          "status": lambda a: sandbox.status(a.get("repo")),
          "reset": lambda a: sandbox.reset(a.get("path"), a.get("why"), CHAT),
-         "propose": lambda a: sandbox.propose(a.get("paths") or a.get("path"), a.get("why"), CHAT["id"])}
+         "propose": lambda a: sandbox.propose(a.get("paths") or a.get("path"), a.get("why"), CHAT["id"]),
+         # the Assistant's memories, across all chats (memory.py)
+         "memory_open": lambda a: (lambda m: f"{m['name']}: {m['description']}\n\n{m['text']}")(
+             __import__("memory").get(a.get("name"))),
+         "memory_save": lambda a: _memory_change("save", a),
+         "memory_edit": lambda a: _memory_change("edit", a),
+         "memory_delete": lambda a: _memory_change("delete", a)}
 
 
 def run(name, args):

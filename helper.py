@@ -435,7 +435,8 @@ def answer_call(system, msgs, label, halted, on_wait=None):
             raise thinklog.Aborted("helper: the Helper is off")
     _acquire("answer", stop)
     try:
-        return _call(system, msgs, label, fill=assist_fill(), cancel=lambda: halted() or not on(), on_wait=on_wait)
+        return _call(system, msgs, label, fill={**assist_fill(), **__import__("memory").fill("hp")},
+                     cancel=lambda: halted() or not on(), on_wait=on_wait)
     finally:
         _release("answer")
 

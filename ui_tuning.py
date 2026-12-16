@@ -77,6 +77,7 @@ function place(){
   left++});
  return left}
 (async function(){
+ if(!document.getElementById("mm")&&location.pathname!=="/settings")return;   // the Assistant page: only buildTuning
  const d=await api("/api/tuning");
  Object.keys(MN).forEach(function(m){const rows=d.items.filter(function(x){return x.model===m});if(rows.length)SEC[m]=build(rows);else placed[m]=true});
  if(place()===0)return;

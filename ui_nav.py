@@ -62,6 +62,7 @@ textarea{resize:none;overflow-y:auto}
  <a href="/queue">Queue</a>
  <a href="/history">History</a>
  <a href="/chat">Chat</a>
+ <a href="/assistant">Assistant</a>
  <a href="/map">Map</a>
  <a href="/graph">List</a>
  <a href="/ask">Ask<span id="qn" class="dn" hidden></span></a>

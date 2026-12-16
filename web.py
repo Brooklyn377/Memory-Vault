@@ -213,7 +213,7 @@ __DRAWER__
 <section><h2>Latest activity</h2><pre id="log"></pre><a class="more" href="/history">All activity in History</a></section>
 </div>
 <section><h2>Pages</h2><div class="links">
-<a href="/queue">Queue</a><a href="/history">History</a><a href="/chat">Chat</a><a href="/map">Map</a><a href="/graph">List</a>
+<a href="/queue">Queue</a><a href="/history">History</a><a href="/chat">Chat</a><a href="/assistant">Assistant</a><a href="/map">Map</a><a href="/graph">List</a>
 <a href="/ask">Ask</a><a href="/todo">To-do</a><a href="/think">Thinking</a><a href="/stats">Stats</a><a href="/settings">Settings</a>
 </div></section>
 </main>

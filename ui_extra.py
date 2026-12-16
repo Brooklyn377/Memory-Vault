@@ -279,6 +279,8 @@ def register(app, authed):
     ui_chat.register(app, authed)
     import ui_term   # the CLI's endpoints (cli/vault.py)
     ui_term.register(app, authed)
+    import ui_assistant   # the Assistant page: memories and the Chats card
+    ui_assistant.register(app, authed)
 
 
 PAGE = r"""<!doctype html>
