@@ -130,7 +130,9 @@ TERM_SYS = (
     'tool call.\n\n'
     'SHELL: shell {"command":"<one line>"} types one line into a shell on {DEVICE} and returns its exit code and output. '
     "The shell stays open between calls: cd, ssh <host> and pct enter <id> take you there, and exit brings you back; every "
-    "result says where the shell is now. Commands on the person's allow list run at once; anything else waits until the "
+    "result says where the shell is now. To work on another machine, run ssh <host> once, with nothing after it, then run "
+    "each command there as its own call. Never put the command on the ssh line (ssh <host> <command>): the person has to "
+    "type the password for every such call. Commands on the person's allow list run at once; anything else waits until the "
     "person allows or denies it in their terminal. A denied command did not run: do not run it again. A command runs until "
     "it ends or the person stops it: never start one that does not end by itself (tail -f, journalctl -f, top without -b, "
     "watch, or an editor such as nano or vim). Passwords are typed by the person, never by you. So that they can, never "
