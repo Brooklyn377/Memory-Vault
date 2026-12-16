@@ -229,6 +229,25 @@ def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None, rem
     CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait, remember=remember)
 
 
+def _skill_draft(do, a):
+    """skill_draft, skill_draft_add or skill_draft_edit: the Helper may not; a draft started or changed is listed under
+    the answer (once per draft), so the person knows it waits for them."""
+    import skills
+    if CHAT.get("who") == "hp":
+        raise ValueError(skills.HP_REFUSED)
+    name = str(a.get("name") or "").strip()
+    if do == "start":
+        out = skills.draft_start(name, a.get("description"), a.get("text"))
+    elif do == "add":
+        out = skills.draft_add(name, a.get("text"))
+    else:
+        out = skills.draft_edit(name, a.get("old"), a.get("new"))
+    d = skills.draft_of(name)
+    if CHAT.get("remember") and d:
+        CHAT["remember"](f"Skill draft waiting for your approval: {name} — {d['description']}", once=name)
+    return out
+
+
 def _memory_change(do, a):
     """memory_save, memory_edit or memory_delete: the Helper may not; each change is recorded on the message (remember)
     and shown under the answer by the code."""
@@ -374,7 +393,12 @@ TOOLS = {"search": do_search,
              __import__("memory").get(a.get("name"))),
          "memory_save": lambda a: _memory_change("save", a),
          "memory_edit": lambda a: _memory_change("edit", a),
-         "memory_delete": lambda a: _memory_change("delete", a)}
+         "memory_delete": lambda a: _memory_change("delete", a),
+         # skills (skills.py): the person calls them; the Assistant only writes drafts for the person to approve
+         "skill_open": lambda a: __import__("skills").open_text(a.get("name")),
+         "skill_draft": lambda a: _skill_draft("start", a),
+         "skill_draft_add": lambda a: _skill_draft("add", a),
+         "skill_draft_edit": lambda a: _skill_draft("edit", a)}
 
 
 def run(name, args):

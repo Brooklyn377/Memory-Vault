@@ -540,6 +540,7 @@ HELP = [
     ("/todo", "this chat's to-do list; /todo add <text>, /todo done <n>, /todo delete <n>"),
     ("/allow", "the allow list; /allow add <command>, /allow remove <command>"),
     ("/memory", "what the Assistant remembers; /memory show <n>, /memory delete <n>"),
+    ("/skills", "your skills; /skills show <n>, /skills delete <n>, /skills approve <n>, /skills discard <n>"),
     ("/limit <characters>", "output the Assistant gets per command"),
     ("/thinking_show on|off", "show or hide the model's thinking here (it thinks either way)"),
     ("/theme white|blue|purple|candy", "the colours, like the web app's themes"),
@@ -567,7 +568,7 @@ class Suggest(Completer):
     your terminal chats by title. Runs in a thread (ThreadedCompleter), so reading the chat list never stops your typing."""
     VALUES = {"/theme": list(THEMES), "/thinking_show": ["on", "off"], "/todo": ["add", "done", "delete"],
               "/allow": ["add", "remove"],
-              "/memory": ["show", "delete"]}
+              "/memory": ["show", "delete"], "/skills": ["show", "delete", "approve", "discard"]}
 
     def __init__(self, app):
         self.app = app
@@ -582,6 +583,9 @@ class Suggest(Completer):
                 name = c.split()[0]
                 if name.startswith(word):
                     yield Completion(name, -len(text))
+            for sk in self.app.skill_lists(fresh=False)[0]:   # your skills, after the commands
+                if ("/" + sk["name"]).startswith(word):
+                    yield Completion("/" + sk["name"], -len(text))
             return
         if " " in rest:
             return
@@ -623,6 +627,7 @@ class App:
             if isinstance(c, FloatContainer):
                 c.floats = [f for f in c.floats if not isinstance(f.content, (CompletionsMenu, MultiColumnCompletionsMenu))]   # 0: the input stays at the bottom
         self.chat_cache = (0.0, [])
+        self.skill_cache = (0.0, ([], []))   # (when read, (skills, drafts)) for the suggestions and /name
         self.last_sug = None   # the suggestions last shown, kept while the next ones are worked out
         self.in_main = False   # the message input (lines above and below it), not a card's question   # (when read, terminal chats) for the menu
         self.secret = PromptSession()
@@ -654,6 +659,19 @@ class App:
                     raise
             self.chat_cache = (time.time(), got)
             self.titles.update({c["id"]: c["title"] for c in got})
+        return got
+
+    def skill_lists(self, fresh=True):
+        """(skills, drafts) from the server. fresh=False (the suggestions): read again after 5 seconds."""
+        at, got = self.skill_cache
+        if fresh or time.time() - at > 5:
+            try:
+                d = self.api.call("GET", "/api/skills")
+                got = (d["skills"], d["drafts"])
+            except Exception:
+                if fresh:
+                    raise
+            self.skill_cache = (time.time(), got)
         return got
 
     @staticmethod
@@ -1120,6 +1138,45 @@ class App:
                 line = Text(f"{i:>3}. {m['name']:<{wide}}   ")
                 line.append(m["description"], style=C["mut"])
                 console.print(line)
+        elif word == "/skills":
+            sub, _, arg = rest.partition(" ")
+            sk, dr = await asyncio.to_thread(self.skill_lists)
+            arg = arg.strip()
+            if sub in ("show", "delete"):
+                if not (arg.isdigit() and 0 < int(arg) <= len(sk)):
+                    say(f"There is no skill number {arg}: /skills lists them.", "yellow")
+                    return
+                one = sk[int(arg) - 1]
+                if sub == "show":
+                    line = Text(one["name"] + "  ", style="bold")
+                    line.append(one["description"], style=C["mut"])
+                    console.print(line)
+                    say(one["text"])
+                else:
+                    r = await asyncio.to_thread(self.api.call, "POST", "/api/skills", {"do": "delete", "name": one["name"]})
+                    say(r["said"])
+                return
+            if sub in ("approve", "discard"):
+                if not (arg.isdigit() and 0 < int(arg) <= len(dr)):
+                    say(f"There is no draft number {arg}: /skills lists them.", "yellow")
+                    return
+                r = await asyncio.to_thread(self.api.call, "POST", "/api/skills", {"do": sub, "name": dr[int(arg) - 1]["name"]})
+                say(r["said"])
+                self.skill_cache = (0.0, ([], []))
+                return
+            if not sk:
+                say("No skills yet.", "dim")
+            wide = max((len(x["name"]) for x in sk + dr), default=0)
+            for i, x in enumerate(sk, 1):
+                line = Text(f"{i:>3}. {x['name']:<{wide}}   ")
+                line.append(x["description"], style=C["mut"])
+                console.print(line)
+            if dr:
+                say("Waiting for your approval:", "bold")
+                for i, x in enumerate(dr, 1):
+                    line = Text(f"{i:>3}. {x['name']:<{wide}}   ")
+                    line.append(x["description"] + ("  (new version)" if x.get("new_version") else ""), style=C["mut"])
+                    console.print(line)
         elif word == "/limit":
             if rest:
                 n = int(rest.replace(",", "")) if rest.replace(",", "").isdigit() else 0
@@ -1156,7 +1213,11 @@ class App:
         elif word in ("/quit", "/exit"):
             raise EOFError()
         else:
-            say(f"There is no command {word}. Type /help for the commands.", "yellow")
+            sk, dr = await asyncio.to_thread(self.skill_lists)
+            if word[1:] in {x["name"] for x in sk + dr}:   # /name of a skill: a message; the server refuses a draft's
+                await self.send(text)
+                return
+            say(f"There is no command or skill {word}. Type /help for the commands, /skills for the skills.", "yellow")
 
     async def send(self, text):
         r = await asyncio.to_thread(self.api.call, "POST", "/api/term/send",
