@@ -29,6 +29,11 @@ import urllib.request
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion, ThreadedCompleter
+from prompt_toolkit.filters import has_completions
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import FloatContainer
+from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsMenu
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
@@ -542,6 +547,52 @@ HELP = [
 ]
 
 
+def when(mid):
+    """A message id (YYYYMMDD-HHMMSS-xxxx) -> "today 14:02", "yesterday 21:40", "Dec 12" or "Dec 12 2025"."""
+    try:
+        t = time.strptime(mid[:15], "%Y%m%d-%H%M%S")
+    except (TypeError, ValueError):
+        return ""
+    day = time.strftime("%Y%m%d", t)
+    if day == time.strftime("%Y%m%d"):
+        return time.strftime("today %H:%M", t)
+    if day == time.strftime("%Y%m%d", time.localtime(time.time() - 86400)):
+        return time.strftime("yesterday %H:%M", t)
+    return time.strftime("%b %-d" if t.tm_year == time.localtime().tm_year else "%b %-d %Y", t)
+
+
+class Suggest(Completer):
+    """Suggestions, shown on the status line: after / the commands, then the values a command takes, and after /switch
+    your terminal chats by title. Runs in a thread (ThreadedCompleter), so reading the chat list never stops your typing."""
+    VALUES = {"/theme": list(THEMES), "/thinking_show": ["on", "off"], "/todo": ["add", "done", "delete"],
+              "/allow": ["add", "remove"]}
+
+    def __init__(self, app):
+        self.app = app
+
+    def get_completions(self, document, event):
+        text = document.text_before_cursor
+        if not text.startswith("/") or "\n" in text:
+            return
+        word, space, rest = text.partition(" ")
+        if not space:
+            for c, d in HELP:
+                name = c.split()[0]
+                if name.startswith(word):
+                    yield Completion(name, -len(text))
+            return
+        if " " in rest:
+            return
+        if word == "/switch":
+            for c in self.app.terminal_chats(fresh=False):
+                if rest.lower() in c["title"].lower() or c["id"].startswith(rest):
+                    yield Completion(c["id"], -len(rest), display=c["title"])
+            return
+        for v in self.VALUES.get(word, []):
+            if v.startswith(rest):
+                yield Completion(v, -len(rest))
+
+
 class Interrupt(Exception):
     """A command came in while you were typing: the prompt steps aside and comes back with your text."""
 
@@ -556,9 +607,21 @@ class App:
         self.session_allow = []   # "this session" answers: gone when this window closes
         set_theme(self.cfg.get("theme", THEME))
         self.status = None   # the Assistant's state from /api/term/status, for the line under the input
+        keys = KeyBindings()
+
+        @keys.add("escape", filter=has_completions, eager=True)
+        def _close(event):   # Esc closes the menu and keeps what you typed
+            event.current_buffer.cancel_completion()
         depth = ColorDepth.TRUE_COLOR if os.environ.get("COLORTERM") in ("truecolor", "24bit") else None
         self.prompt = PromptSession(bottom_toolbar=self.toolbar, refresh_interval=0.5, style=self.pt_style(),
-                                    color_depth=depth)
+                                    color_depth=depth, completer=ThreadedCompleter(Suggest(self)),
+                                    complete_while_typing=True, reserve_space_for_menu=0,
+                                    key_bindings=keys)
+        for c in self.prompt.layout.walk():   # no pop-up menu: the suggestions go on the status line (toolbar)
+            if isinstance(c, FloatContainer):
+                c.floats = [f for f in c.floats if not isinstance(f.content, (CompletionsMenu, MultiColumnCompletionsMenu))]   # 0: the input stays at the bottom
+        self.chat_cache = (0.0, [])
+        self.last_sug = None   # the suggestions last shown, kept while the next ones are worked out   # (when read, terminal chats) for the menu
         self.secret = PromptSession()
         self.events = None
         self.jobs = None
@@ -575,10 +638,65 @@ class App:
     def pt_style(self):
         a, m = C["acc"], C["mut"]
         return Style.from_dict({"mark": f"bold {a}", "bottom-toolbar": f"noreverse {a}", "bottom-toolbar.text": a,
-                                "why": m})
+                                "why": m, "opt": m, "pick": f"bold underline {a}"})
+
+    def terminal_chats(self, fresh=True):
+        """Your terminal chats from every device, the newest first. fresh=False (the menu): read again after 5 seconds."""
+        at, got = self.chat_cache
+        if fresh or time.time() - at > 5:
+            try:
+                got = [c for c in self.api.call("GET", "/api/chat/list")["chats"] if c.get("terminal")]
+            except Exception:
+                if fresh:
+                    raise
+            self.chat_cache = (time.time(), got)
+            self.titles.update({c["id"]: c["title"] for c in got})
+        return got
+
+    @staticmethod
+    def chat_meta(c):
+        return " · ".join(x for x in (c.get("terminal", ""), when(c.get("last", ""))) if x)
+
+    def suggestions(self):
+        """The status line while there are suggestions: their names, the one Tab picked underlined; cut to the width."""
+        buf = self.prompt.default_buffer
+        st = buf.complete_state
+        if st is None and buf.text.startswith("/"):   # new ones are being worked out: keep the last ones, no flicker
+            return self.last_sug
+        if not st or not st.completions:
+            self.last_sug = None
+            return None
+        names = [c.display_text for c in st.completions]
+        cur = st.complete_index
+        width = max(20, console.size.width - 1)
+        start = 0
+        if cur is not None:   # slide the window so the picked one shows
+            while start < cur and len("  ".join(names[start:cur + 1])) + 2 > width:
+                start += 1
+        out, used = [], 0
+        if start:
+            out.append(("class:opt", "… "))
+            used = 2
+        for i in range(start, len(names)):
+            piece = names[i] + "  "
+            if used + len(piece) > width - 2:
+                out.append(("class:opt", "…"))
+                break
+            out.append(("class:pick" if i == cur else "class:opt", names[i]))
+            out.append(("", "  "))
+            used += len(piece)
+        self.last_sug = out
+        return out
 
     def toolbar(self):
-        """The line under the input: the Assistant's state, this call's tokens, its context."""
+        """The line under the input: the suggestions while you type a /command, else the Assistant's state, this call's
+        tokens, its context."""
+        try:
+            sug = self.suggestions()
+        except Exception:
+            sug = None
+        if sug:
+            return sug
         s = self.status
         if not s:
             return ""
@@ -901,12 +1019,15 @@ class App:
             for c, d in HELP:
                 say(f"{c:<31} {d}")
         elif word == "/chats":
-            chats = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
+            chats = await asyncio.to_thread(self.terminal_chats)
             self.listed = [c["id"] for c in chats]
-            self.titles.update({c["id"]: c["title"] for c in chats})
+            if not chats:
+                say("No terminal chats yet. Type a message to start one.", "dim")
+            wide = max((len(c["title"]) for c in chats), default=0)
             for i, c in enumerate(chats, 1):
-                say(f"{i:>3}. {c['title']}" + ("  (terminal)" if c.get("terminal") else "") + f"  [{c['id']}]",
-                    "bold" if c["id"] == self.chat else "")
+                line = Text(f"{i:>3}. {c['title']:<{wide}}   ", style="bold" if c["id"] == self.chat else "")
+                line.append(self.chat_meta(c), style=C["mut"])
+                console.print(line)
         elif word == "/new":
             self.chat, self.printed = "new", {}
             self.welcome("new terminal chat")
@@ -916,9 +1037,12 @@ class App:
             if not cid:
                 say("Give a chat: its number from /chats, or its id.", "yellow")
                 return
-            if cid not in self.titles:
-                chats = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
-                self.titles.update({c["id"]: c["title"] for c in chats})
+            every = (await asyncio.to_thread(self.api.call, "GET", "/api/chat/list"))["chats"]
+            web = {c["id"] for c in every if not c.get("terminal")}
+            if cid in web:
+                say("That is a web chat: open it in the web app. vault opens terminal chats only.", "yellow")
+                return
+            self.titles.update({c["id"]: c["title"] for c in every})
             self.chat, self.printed = cid, {}
             self.welcome(self.titles.get(cid, cid))
             self.open_stream()
@@ -1020,7 +1144,10 @@ class App:
                         say(e, "red")
                 try:
                     self.typing = True
-                    text = (await self.prompt.prompt_async([("class:mark", "› ")], default=draft)).strip()
+                    menu = draft == "/switch "   # /switch on its own: open with the menu of chats
+                    text = (await self.prompt.prompt_async(
+                        [("class:mark", "› ")], default=draft,
+                        pre_run=(lambda: self.prompt.app.current_buffer.start_completion()) if menu else None)).strip()
                     draft = ""
                 except Interrupt:
                     draft = self.prompt.default_buffer.text
@@ -1033,6 +1160,9 @@ class App:
                 finally:
                     self.typing = False
                 if not text:
+                    continue
+                if text == "/switch":
+                    draft = "/switch "
                     continue
                 try:
                     if text.startswith("/"):
