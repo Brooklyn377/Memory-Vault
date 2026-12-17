@@ -326,6 +326,44 @@ def _special(words):
     return ""
 
 
+SED_RANGE = re.compile(r"(\d+|\$)(,(\d+|\$))?p")
+SED_BAD = "sed with something other than -n and a line range like 1,30p"
+AWK_BAD = "awk with system, getline, |, @, a > after print, or an option other than -F and -v"
+AWK_PRINT_TO = re.compile(r"\bprintf?\b[^;}\n]*>")
+
+
+def _sed(words):
+    """Built in, not on the list: sed -n with one line range (N,Mp, Np, N,$p) prints lines and nothing else."""
+    ok = (len(words) >= 3 and words[1] == "-n" and SED_RANGE.fullmatch(words[2])
+          and not any(w.startswith("-") and w != "-" for w in words[3:]))
+    return "" if ok else SED_BAD
+
+
+def _awk(words):
+    """Built in, not on the list: awk that cannot run a command, write a file or load code."""
+    i = 1
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        w = words[i]
+        if w == "--":
+            i += 1
+            break
+        if w in ("-F", "-v"):
+            i += 2
+        elif w[:2] in ("-F", "-v"):
+            i += 1
+        else:
+            return AWK_BAD   # other options write files (--dump-variables, --profile, -o), load code (-f, -i, -l, -E) or debug
+    if i >= len(words):
+        return AWK_BAD
+    prog = words[i].replace("||", "")   # || is "or"; a single | pipes to or from a command
+    if any(x in prog for x in ("system", "getline", "|", "@")) or AWK_PRINT_TO.search(prog):
+        return AWK_BAD
+    return ""
+
+
+BUILT_IN = {"sed": _sed, "awk": _awk}
+
+
 def _ssh_inner(words):
     """ssh's words -> (problem, the remote command or "")."""
     i = 1
@@ -352,6 +390,14 @@ def check(command, allow):
     out = [(p, "") for p in problems]
     for words in parts:
         hit = [e for e in allow if _matches(words, e)]
+        rule = BUILT_IN.get(words[0])
+        if rule:
+            bad = rule(words)
+            if not bad:
+                continue   # allowed by the built-in rule, whatever the list holds
+            if not hit:
+                out.append((bad, " ".join(words)))
+                continue
         if not hit:
             text = " ".join(words)
             out.append((f"Not on the allow list: {text}", text))

@@ -29,7 +29,8 @@ LIMIT = 30000   # characters of output per command, until the CLI says its own
 CLI = Path(__file__).resolve().parent / "cli" / "vault.py"   # this server's copy of the CLI: the one a CLI updates to
 
 # Commands that run without a card. An entry allows every command whose first words are the entry's words. The CLI adds
-# stricter rules for find, date, ip, journalctl and hostname (see cli/vault.py).
+# stricter rules for find, date, ip, journalctl and hostname, and has built-in rules, outside this list, for
+# sed -n with a line range and for awk that cannot run commands or write files (see cli/vault.py).
 DEFAULT_ALLOW = ["ls", "cat", "head", "tail", "grep", "find", "stat", "du", "df", "free", "uptime", "ps", "top -b", "journalctl",
                  "systemctl status", "ip", "ss", "lsblk", "zpool status", "zfs list", "pct list", "pct config", "qm list",
                  "docker ps", "podman ps", "uname", "whoami", "hostname", "date", "ssh", "pct enter", "exit"]
