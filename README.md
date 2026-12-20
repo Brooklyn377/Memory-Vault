@@ -19,8 +19,9 @@ Everything else lives in [`docs/`](docs/index.md), one topic per page.
 | Page | What is on it |
 |---|---|
 | **[Index](docs/index.md)** | every page, grouped by topic |
-| [Install](docs/01-install.md) | requirements, the one-line installer and its options, after installing |
-| [Model groups](docs/02-model-groups.md) | which models work at once, hardware limits, the priority queue |
+| [Install](docs/install.md) | requirements, the one-line installer and its options, after installing |
+| [Model groups](docs/model-groups.md) | which models work at once, hardware limits, the priority queue |
+| [Update](docs/update.md) | the Settings page, the CLI flags, roll back, rebuilding llama.cpp |
 
 ## Install
 In the Proxmox host shell, as root:
@@ -28,7 +29,7 @@ In the Proxmox host shell, as root:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Brooklyn377/Memory-Vault/main/install.sh)"
 ```
 It asks for the container, storage, network and which models to download, one question at a time.
-Every option and what to do after installing: [docs/01-install.md](docs/01-install.md).
+Every option and what to do after installing: [docs/install.md](docs/install.md).
 
 ## Model groups and priority
 
@@ -38,7 +39,7 @@ A **group** is a list of models allowed to work at the same time, wherever they 
 
 Each piece of hardware has its own limit (default 1), and the priority list on that card decides which waiting model is loaded next.
 
-The full rules, the slider and hold controls on each model card, and how a turn passes: [docs/02-model-groups.md](docs/02-model-groups.md).
+The full rules, the slider and hold controls on each model card, and how a turn passes: [docs/model-groups.md](docs/model-groups.md).
 
 ## Stats
 The **Stats** page (in the menu) shows memory per device as bars: this server's memory (each model loaded here, the rest, the file cache, free), and for each machine with a model runner its memory, each graphics card's memory (with the system RAM the card uses, GTT, which grows when the card's own memory is full). It also shows whether each runner is up to date, and the last server change. It only reads; nothing there changes a setting. It refreshes every 5 seconds while it is open.
@@ -59,34 +60,15 @@ The **History** tab lists everything the models and you did, newest first, from 
 - **Settings**: model downloads (here and on a server), servers saved, groups saved, models loaded or stopped by you.
 - **Model calls** (off until you tick it): every call to a model.
 ## Update
-New versions come from this repository. The easiest way: **Settings → Updates** (at the bottom) shows the installed
-and newest version, with **Check now** and **Update now**. The page checks for a newer version each time you open it,
-and a **1** appears next to Settings in the menu when the last check found one. Update now runs the same updater as below and shows
-its progress; the page reloads when it is done. When an update is waiting, a list under the buttons shows what each release
-you have not applied yet changed, newest first. It comes from the release notes each release is published with, so a
-release made before notes were added only shows its name. A collapsed **Recent releases** section lists the last 10 releases
-(all that GitHub gives), marking the installed one and the ones not applied yet. Each release is one line you tap to open its notes;
-the same goes for the releases not applied yet.
-**Roll back** is on each release in the Recent releases list: open a release older than the one you are running and press **Roll
-back to this version**. After a confirmation it installs that exact release the way an update does (it is downloaded and
-checked, the current code is backed up, the services restart, and the page reloads). Your settings, login, models and vault are
-not touched; a much older version may not understand settings made in newer ones. Only the last 10 releases are listed (all
-that GitHub shows), and Update now brings you back to the newest. From the command line: `memory-agent-update --to <the full
-40 character version>`, or `memory-agent-update --rollback` for the code from before the last update.
-Or on the Proxmox host:
-```bash
-pct exec CTID -- /usr/local/bin/memory-agent-update            # install the newest version
-pct exec CTID -- /usr/local/bin/memory-agent-update --check    # only say whether there is one
-pct exec CTID -- /usr/local/bin/memory-agent-update --rollback # go back to the code from before the last update
-```
-The full path is needed with `pct exec`, which does not search `/usr/local/bin`. (Or run `memory-agent-update` in the
-container's own console.) An update backs up the current code, replaces the
-code and Python packages, restarts the services and checks that the web page answers. If that check fails it
-puts the old code back by itself. Your login, settings, models and vault are never touched. llama.cpp is not
-rebuilt by an update. To get a newer llama.cpp (a new model may need one), use **Settings → Updates → llama.cpp**: it
-shows the release this container's llama-server was built from and the newest release, builds the newest one for the CPU
-or GPU in use and switches to it only if the build works (the model servers that are running restart), and can put the
-previous build back. The external servers are updated from their own section on the Servers card. The repository and branch it follows are in `/etc/memory-agent/source`.
+
+New versions come from this repository. The easy way is **Settings → Updates**, which shows the installed and newest version and applies them.
+
+An update backs up the current code, replaces the code and Python packages, restarts the services and checks that the page answers; if that check fails it puts the old code back by itself. Your login, settings, models and vault are never touched.
+
+**Roll back** to any of the last 10 releases from the page, or with `memory-agent-update --rollback`. **llama.cpp is not rebuilt by an update**; it has its own button on that page.
+
+The Settings page in detail, every command-line flag, and rebuilding llama.cpp: [docs/update.md](docs/update.md).
+
 ## Uninstall
 Everything lives in the container. Stop it and delete it in the Proxmox web interface, or on the host:
 `pct stop CTID && pct destroy CTID`. This deletes the vault too; copy `/srv/memory-vault` out first if you want it.
