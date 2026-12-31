@@ -21,7 +21,7 @@ Everything else lives in [`docs/`](docs/index.md), one topic per page.
 | **[Index](docs/index.md)** | every page, grouped by topic |
 | [Install](docs/install.md) | requirements, the one-line installer and its options, after installing |
 | [Model groups](docs/model-groups.md) | which models work at once, hardware limits, the priority queue |
-| [The Assistant](docs/assistant.md) | what it sees, its tools, the sandbox, Git servers, chat memory |
+| [The Assistant](docs/assistant.md) | what it sees, its tools, the sandbox, Git servers, chat memory, and the `vault` terminal client |
 | [Update](docs/update.md) | the Settings page, the CLI flags, roll back, rebuilding llama.cpp |
 | [Stats and History](docs/stats-history.md) | what the Stats page shows, every History entry type, the journal size limit |
 
@@ -95,14 +95,10 @@ It gets your message and nothing else, and uses its tools for the rest: your vau
 
 Changes to a Git repository are proposed file by file, and only a server marked **read and write** is ever pushed to.
 
+You can also chat with it from a terminal on your own devices, with a shell it can use there, using the `vault` command.
+
 All of it on one page: [docs/assistant.md](docs/assistant.md).
 
-## Terminal (CLI)
-Chat with the Assistant from a terminal on your own devices, with a shell it can use there. Install it with one line:
-```
-curl -fsSL https://raw.githubusercontent.com/Brooklyn377/Memory-Vault/main/cli/install.sh | bash
-```
-Then run `vault`. It asks for the server's address and your login once. Commands on the allow list run at once; anything else waits for you to allow or deny it. Type /help for the commands.
 ## Optional: the Helper
 A small fifth model that works for the Assistant on a server of its own, for example an old 4 GB card in a separate container with the model runner. It works outside the turns: it never waits for another model and never makes one wait. Choose its external server on its card; a server another model uses is refused.
 - Jobs: the Assistant hands it small jobs (find where something is, read a file, write one small change) and carries on with its own work. Up to the Helper server's slots run at once; more wait in line. Each result reaches the Assistant with its next tool result. The Assistant cannot answer you while a job runs or an edit waits for its decision.

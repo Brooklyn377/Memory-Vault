@@ -129,3 +129,11 @@ in the same format as an imported chat, so the Sweeper reads it and the notes ca
   read and write, and a token per model. A model without a token cannot read it. Tokens are stored root-only in
   `/etc/memory-agent/git/` and are never shown again or sent to a model. Nothing is pushed except a change you
   approved on an Ask card, and only to a server marked read and write.
+
+## Using the Assistant from a terminal (CLI)
+Chat with the Assistant from a terminal on your own devices, with a shell it can use there. Install it with one line:
+```
+curl -fsSL https://raw.githubusercontent.com/Brooklyn377/Memory-Vault/main/cli/install.sh | bash
+```
+Then run `vault`. It asks for the server's address and your login once. Commands on the allow list run at once; anything else waits for you to allow or deny it. Type /help for the commands.
+
