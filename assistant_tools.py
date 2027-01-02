@@ -200,7 +200,7 @@ class _PerAnswer(MutableMapping):
         d = getattr(self._t, "d", None)
         if d is None:
             d = self._t.d = {"id": "", "chat": "", "web": [], "web_calls": 0, "cancel": None, "show": None, "who": "pa",
-                             "wait": None, "remember": None}
+                             "wait": None, "remember": None, "pause": None}
         return d
 
     def __getitem__(self, k):
@@ -222,11 +222,12 @@ class _PerAnswer(MutableMapping):
 CHAT = _PerAnswer()   # the chat message being answered:
 # its id (so a proposed change records where it came from), the chat it is in (its to-do list), the web looked at so far, and for a sandbox command: cancel() says the
 # answer was stopped or deleted, show() tells the chat page what is running; who: "pa" the Assistant or "hp" the Helper answers it;
-# wait(bool) tells the chat page a terminal chat's answer waits for its CLI
+# wait(bool) tells the chat page a terminal chat's answer waits for its CLI; pause() frees the Assistant for other chats while a
+# tool waits for the person (ui_chat._Place): the answer takes its place again when the tool returns
 
 
-def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None, remember=None):
-    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait, remember=remember)
+def start_message(mid, cancel=None, show=None, chat="", who="pa", wait=None, remember=None, pause=None):
+    CHAT.update(id=mid, chat=chat, web=[], web_calls=0, cancel=cancel, show=show, who=who, wait=wait, remember=remember, pause=pause)
 
 
 def _skill_draft(do, a):

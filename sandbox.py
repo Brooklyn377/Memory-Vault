@@ -31,6 +31,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+from contextlib import contextmanager
 import time
 import urllib.parse
 from pathlib import Path
@@ -157,11 +158,13 @@ _ONCE = {}   # {chat message id: hosts you allowed once}: once lasts the rest of
 
 
 def once(mid):
-    """The hosts allowed once for this answer. Only one answer runs commands at a time, so the others are dropped."""
-    if mid not in _ONCE:
-        _ONCE.clear()
-        _ONCE[mid] = set()
-    return _ONCE[mid]
+    """The hosts allowed once for this answer, kept until it ends (another answer may run commands while it is paused)."""
+    return _ONCE.setdefault(mid, set())
+
+
+def ended(mid):
+    """This answer ended: what you allowed once for it no longer counts."""
+    _ONCE.pop(mid, None)
 
 
 def clear_pending():
@@ -190,13 +193,14 @@ def _got(a):
     return None
 
 
-def _ask(mid, e, command, need, cancel):
+def _ask(mid, e, command, need, cancel, pause):
     """Ask you about these hosts under the chat message, before the command starts, and wait for as long as it takes.
-    -> once, always, deny or stopped."""
+    pause() frees the Assistant for other chats meanwhile. -> once, always, deny or stopped."""
     a = PENDING / f"{mid}.answer"
     a.unlink(missing_ok=True)
     _post(mid, e, command, need, False)
     agent.log(f"sandbox: asked you in the chat whether a command in {e['name']} may reach {', '.join(need)}")
+    pause()
     try:
         while True:
             if cancel and cancel():
@@ -222,6 +226,7 @@ def _confirm(chat, e, action, files, why):
     tmp.write_text(json.dumps({"kind": "remove", "action": action, "server": e["name"], "files": files, "why": why}))
     os.replace(tmp, q)
     agent.log(f"sandbox: asked you in the chat whether the Assistant may {action} {', '.join(files)[:200]}: {why}")
+    _pause(chat)()
     try:
         while True:
             if cancel and cancel():
@@ -242,6 +247,34 @@ def _confirm(chat, e, action, files, why):
 DENIED = ("The person DENIED this, so nothing was removed. Do not delete, reset or recreate the file: view it again and fix "
           "the lines that are wrong with replace or replace_lines.")
 STOPPED = "STOPPED by the person while it waited for their answer. Nothing was removed."
+
+
+def _pause(chat):
+    """What frees the Assistant for other chats while this answer waits for the person (ui_chat._Place)."""
+    return (chat or {}).get("pause") or (lambda: None)
+
+
+_BUSY, _BUSY_LOCK = {}, threading.Lock()   # Git server id -> the lock of its working copy
+
+
+@contextmanager
+def _alone(e, chat):
+    """One command at a time in a working copy, and nothing removed from it under a running one: an answer paused on a card
+    may have a command running there while another chat's answer goes on. That one is paused too until the copy is free.
+    -> True, or False when the answer was stopped while it waited."""
+    with _BUSY_LOCK:
+        lock = _BUSY.setdefault(e["id"], threading.Lock())
+    cancel, got = (chat or {}).get("cancel"), lock.acquire(blocking=False)
+    while not got:
+        if cancel and cancel():
+            break
+        _pause(chat)()
+        got = lock.acquire(timeout=0.5)
+    try:
+        yield got
+    finally:
+        if got:
+            lock.release()
 
 
 def _why(why):
@@ -651,15 +684,16 @@ def _limit():
 # The tools that work by line number (replace_lines, insert, copy) need the file as the Assistant last saw it: view, or
 # grep, shows the numbers, and its own edits keep them current. Anything else that changes the file (a command, the
 # repository moving on) makes them stale, and the tool asks it to view the file again. (Git server id, path) -> fingerprint.
-SEEN = {}   # (who answers: "pa" the Assistant or "hp" the Helper, Git server id, path) -> (fingerprint, lines viewed)
+SEEN = {}   # (who answers and in which chat (_who), Git server id, path) -> (fingerprint, lines viewed)
 LAST = {}   # (Git server id, path) -> (fingerprint after the change, who answered) for the newest change by an editor tool
 WHOSE = {"pa": "the Assistant's", "hp": "the Helper's"}
 
 
 def _who():
-    """Which chat answer is calling: the Assistant's or the Helper's. They run side by side, each with its own lines viewed."""
+    """Which chat answer is calling: (the Assistant's "pa" or the Helper's "hp", its chat). Answers run side by side, or one
+    goes on while another is paused, so each chat has its own lines viewed."""
     import assistant_tools
-    return assistant_tools.CHAT.get("who") or "pa"
+    return assistant_tools.CHAT.get("who") or "pa", assistant_tools.CHAT.get("chat") or ""
 
 
 def _wrote(e, inner, p):
@@ -686,7 +720,7 @@ def _fresh(e, inner, p, a, b):
     label = _label(e, inner)
     last = LAST.get((e["id"], inner))
     if have and have[0] != sha and last and last[0] == sha and last[1] != who:   # the other answer changed it since
-        raise Refused(f"Nothing was changed: {label} was changed by the other answer ({WHOSE.get(last[1], last[1])}) since you "
+        raise Refused(f"Nothing was changed: {label} was changed by the other answer ({WHOSE.get(last[1][0], last[1][0])}) since you "
                       "viewed it. View it again, then make the change.")
     if a > b:
         raise Refused(f"Nothing was changed: you have not viewed {label} since it last changed. View it, then make the change.")
@@ -934,10 +968,18 @@ def delete(path, why=None, chat=None):
     """Asks you first, always: a file in the working copy holds the Assistant's work, or the repository's."""
     e, inner, p = _file(path, True)
     why = _why(why)
-    what = _confirm(chat, e, "delete", [_label(e, inner)], why)
-    if what != "allow":
-        return STOPPED if what == "stopped" else DENIED
-    p.unlink()
+    while True:
+        asked = _sha(p)
+        what = _confirm(chat, e, "delete", [_label(e, inner)], why)
+        if what != "allow":
+            return STOPPED if what == "stopped" else DENIED
+        with _alone(e, chat) as free:
+            if not free:
+                return STOPPED
+            e, inner, p = _file(path, True)   # another chat may have removed it while the card waited
+            if _sha(p) == asked:
+                p.unlink()
+                break   # changed by another chat meanwhile: you are asked again
     return (f"Deleted {_label(e, inner)} from the working copy. It is still in the repository until you propose the delete and "
             "the person approves.")
 
@@ -974,37 +1016,50 @@ def status(repo):
 
 
 def _losing(e, root, inner=""):
-    """The files whose changes a reset throws away (new or changed ones; putting back a file it deleted loses nothing)."""
-    return [_label(e, rel) for rel, kind, _ in _changes(e, root)
+    """The files whose changes a reset throws away (new or changed ones; putting back a file it deleted loses nothing), each
+    with its fingerprint."""
+    return [(_label(e, rel), _sha(_work(e) / rel)) for rel, kind, _ in _changes(e, root)
             if kind != "deleted" and (not inner or rel == inner or rel.startswith(inner + "/"))]
 
 
 def reset(path, why=None, chat=None):
     """Asks you first when it would throw changes away."""
     e, inner = _split(path)
+    asked = None   # what you allowed to be thrown away: if another chat changed it while the card waited, you are asked again
+    while True:
+        with _alone(e, chat) as free:
+            if not free:
+                return STOPPED
+            done, lose = _reset(e, inner, asked)
+        if done:
+            return done
+        asked = lose
+        what = _confirm(chat, e, "reset", [label for label, _ in lose], _why(why))
+        if what != "allow":
+            return STOPPED if what == "stopped" else DENIED
+
+
+def _reset(e, inner, asked):
+    """-> (what it did, None), or (None, [(file, fingerprint)]) when it would throw away changes other than asked."""
     root, work = sync(e), _work(e)
     if not inner:
         lose = _losing(e, root)
-        if lose:
-            what = _confirm(chat, e, "reset", lose, _why(why))
-            if what != "allow":
-                return STOPPED if what == "stopped" else DENIED
+        if lose and lose != asked:
+            return None, lose
         shutil.rmtree(work, ignore_errors=True)
         (_box(e) / "base.json").unlink(missing_ok=True)
         sync(e)
         return (f"Reset the whole working copy of {e['name']} to the repository ({e['branch']}). Your changes there are gone; "
-                "its virtualenv is kept.")
+                "its virtualenv is kept."), None
     if Path(inner).parts[0] == OUT:
         raise Refused(f"{OUT} holds saved command output only. Nothing was done.")
     _safe(work, inner)
     ch = [(rel, kind) for rel, kind, _ in _changes(e, root) if rel == inner or rel.startswith(inner + "/")]
     if not ch:
-        return f"{_label(e, inner)} is the same as the repository: nothing to reset."
+        return f"{_label(e, inner)} is the same as the repository: nothing to reset.", None
     lose = _losing(e, root, inner)
-    if lose:
-        what = _confirm(chat, e, "reset", lose, _why(why))
-        if what != "allow":
-            return STOPPED if what == "stopped" else DENIED
+    if lose and lose != asked:
+        return None, lose
     m, repo = _manifest(e), _repo(root)
     base = dict(m.get("files") or {})
     for rel, kind in ch:
@@ -1016,7 +1071,7 @@ def reset(path, why=None, chat=None):
             _copy(root / rel, p)
             base[rel] = repo[rel]
     _store(e, {"head": m.get("head"), "files": base})
-    return f"Reset {len(ch)} file{'s' if len(ch) != 1 else ''} in {e['name']} to the repository's version: {', '.join(r for r, _ in ch)}."
+    return f"Reset {len(ch)} file{'s' if len(ch) != 1 else ''} in {e['name']} to the repository's version: {', '.join(r for r, _ in ch)}.", None
 
 
 def propose(paths, why, chat=""):
@@ -1105,7 +1160,7 @@ def _bwrap(e, sock):
     return a + ["--", "/usr/bin/python3", "-I", "/run/sandbox/fwd.py", "/run/sandbox/proxy.sock", str(PORT)]
 
 
-def _exec(e, command, allowed, cancel=None, live=None):
+def _exec(e, command, allowed, cancel=None, live=None, pause=None):
     """Run one shell command in the sandbox. -> (exit code, seconds, the proxy, whether it was stopped). The proxy says
     which hosts were refused (blocked, without live), allowed too late (late) and whether anything used it (seen). live:
     a _Live that asks you about other hosts while it runs. Its output, stdout and stderr together, is in <box>/out.txt.
@@ -1133,6 +1188,8 @@ def _exec(e, command, allowed, cancel=None, live=None):
                         pass
                     p.wait()
                     break
+                if live and live.waiting and pause:   # a card is open: the Assistant is free for other chats meanwhile
+                    pause()
                 time.sleep(0.2)
         return p.returncode, time.time() - began, proxy, stopped
     finally:
@@ -1176,7 +1233,7 @@ def run(repo, command, want=None, chat=None):
     """The run tool. chat: {"id": the chat message, "cancel": says the answer was stopped, "show": tells the chat page
     what is running}."""
     chat = chat or {}
-    cancel, show = chat.get("cancel"), chat.get("show") or (lambda x: None)
+    cancel = chat.get("cancel")
     e, command = _entry(repo), str(command or "").strip()
     if not command:
         raise Refused("Give the command to run. Nothing ran.")
@@ -1190,7 +1247,7 @@ def run(repo, command, want=None, chat=None):
     always, ok = hosts(), once(mid)
     need = [h for h in want if h not in always and h not in ok]
     if need:
-        what = _ask(mid, e, command, need, cancel)
+        what = _ask(mid, e, command, need, cancel, _pause(chat))
         if what == "stopped":
             return "STOPPED by the person while it waited for their answer. The command did not run."
         if what == "deny":
@@ -1204,11 +1261,20 @@ def run(repo, command, want=None, chat=None):
             ok.update(need)
         agent.log(f"sandbox: you allowed {', '.join(need)} {'always' if what == 'always' else 'once'} for a command in {e['name']}")
     allowed = sorted(set(always) | set(want) | ok)
+    with _alone(e, chat) as free:
+        if not free:
+            return "STOPPED by the person while it waited for their answer. The command did not run."
+        return _run(e, command, allowed, mid, chat)
+
+
+def _run(e, command, allowed, mid, chat):
+    """The command itself, and what the Assistant reads about it."""
+    cancel, show = chat.get("cancel"), chat.get("show") or (lambda x: None)
     note = _venv(e, cancel)
     live = _Live(mid, e, command, cancel, set(allowed))
     show({"server": e["name"], "command": command, "since": time.time()})
     try:
-        code, secs, proxy, stopped = _exec(e, command, allowed, cancel, live)
+        code, secs, proxy, stopped = _exec(e, command, allowed, cancel, live, _pause(chat))
     finally:
         show(None)
     before = [h for h in allowed if h not in live.live]

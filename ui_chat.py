@@ -12,6 +12,7 @@ import json
 import re
 import secrets
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -1010,7 +1011,7 @@ def _show_running(m, what):
     _save(m)
 
 
-def assistant_answer(m, who="pa"):
+def assistant_answer(m, who, place):
     """The tool loop: the Assistant runs tools until it answers. who "hp": the Helper answers in its place, with the same
     prompt, tools and checks, on its own server (_ask_helper). It gets your message and nothing else: what it needs from
     the vault or a Git server it looks up with its tools. A reply must be nothing but JSON (see _read_reply): anything
@@ -1019,7 +1020,8 @@ def assistant_answer(m, who="pa"):
     import helper
     import term
     assistant_tools.start_message(m["id"], cancel=lambda: halted(m), show=lambda what: _show_running(m, what), chat=chat_of(m),
-                                  who=who, wait=lambda on: _term_wait(m, on), remember=lambda line, once=None: _remember(m, line, once))
+                                  who=who, wait=lambda on: _term_wait(m, on), remember=lambda line, once=None: _remember(m, line, once),
+                                  pause=lambda: place.pause(m))
     terminal = bool(term.device(chat_of(m)))   # a terminal chat: its own prompt and tools (TERM_SYS, TERM_TOOLS)
     system = TERM_SYS if terminal else ASSIST_SYS
     helper.begin(m)   # Helper jobs started in this answer belong to it; handle() ends them
@@ -1101,7 +1103,10 @@ def assistant_answer(m, who="pa"):
             if name in helper.HELPER_TOOLS:
                 result, failed = helper.assistant_call(name, args, m, lambda: halted(m))
             else:
-                result, failed = assistant_tools.run_call(name, args)
+                try:
+                    result, failed = assistant_tools.run_call(name, args)
+                finally:
+                    place.resume(m)   # it may have waited for the person, with the Assistant free for other chats
             m["work"].append(_did(name, args, result, failed))
             _check(m)   # stopped while a tool ran (a sandbox command, or waiting for your answer on its hosts)
             if name in helper.HELPER_TOOLS and not failed:   # its own words: a job started, a result, an edit applied
@@ -1147,18 +1152,17 @@ def earlier_turns(m):
     return chatmemory.turns(m)
 
 
-def handle(m, who="gpt"):
+def handle(m, who, place):
     _check(m)
     top, extra = [], []
     if who in ("pa", "hp"):
-        import turns
         import helper
         try:
             if who == "pa":
-                with turns.hold("pa"):   # the whole task keeps the Assistant's turn, also while a tool runs between its calls
-                    reply, opened = assistant_answer(m)
+                place.keep_turn()
+                reply, opened = assistant_answer(m, "pa", place)
             else:   # the Helper works outside the turns: it never waits for another model
-                reply, opened = assistant_answer(m, "hp")
+                reply, opened = assistant_answer(m, "hp", place)
         finally:
             helper.end(m["id"])   # stopped, failed or answered: a Helper job still open is stopped
         extra = list(dict.fromkeys(opened))
@@ -1262,7 +1266,6 @@ def _archive(m):
 
 
 def watch():
-    import threading
     agent.log("chat worker started")
     import jobs
     import sandbox
@@ -1279,6 +1282,7 @@ def watch():
             m["status"] = "queued"
             m.pop("running", None)
             m.pop("term_wait", None)
+            m.pop("paused", None)
             (HALT / m["id"]).unlink(missing_ok=True)
             _save(m)
         if m["status"] == "replied" and not m.get("archived"):   # replies from before chats were saved as conversations
@@ -1353,38 +1357,153 @@ def _next(line):
         return pick
 
 
+def _wanted(queued_only=False):
+    """A message is waiting to be answered (or is being answered now). A paused answer, and the messages behind it in its
+    chat, do not count: nothing can be done for them until the person responds."""
+    msgs = _all()
+    paused = {chat_of(x) for x in msgs if x["status"] == "working" and x.get("paused")}
+    return any(x["status"] in (("queued",) if queued_only else ("queued", "working")) and chat_of(x) not in paused for x in msgs)
+
+
+class _Seat:
+    """Who a line is working for: one answer at a time. An answer that waits for the person gives its seat up, and takes it
+    back when the response is there: after the answer that has it now, before new messages."""
+
+    def __init__(self):
+        self.cv, self.taken, self.back = threading.Condition(), False, []
+
+    def take(self):
+        with self.cv:
+            self.cv.wait_for(lambda: not self.taken and not self.back)
+            self.taken = True
+
+    def take_back(self, cancel):
+        """-> False when cancel() said the answer is no longer wanted before the seat was free."""
+        me = object()
+        with self.cv:
+            self.back.append(me)
+            try:
+                while self.taken or self.back[0] is not me:
+                    if cancel():
+                        return False
+                    self.cv.wait(0.5)
+                self.taken = True
+                return True
+            finally:
+                self.back.remove(me)
+                self.cv.notify_all()
+
+    def free(self):
+        with self.cv:
+            self.taken = False
+            self.cv.notify_all()
+
+
+SEATS = {"pa": _Seat(), "hp": _Seat()}
+
+
+class _Place:
+    """One answer's hold on its line's seat and, for the Assistant, on the model's turn. Made with the seat already taken."""
+
+    def __init__(self, line):
+        self.seat, self.held, self.turn, self.turned = SEATS[line], True, None, False
+
+    def keep_turn(self):
+        """The whole task keeps the Assistant's turn, also while a tool runs between its calls."""
+        import turns
+        self.turn = turns.hold("pa")
+        self.turn.__enter__()
+
+    def _give(self):
+        turn, self.turn = self.turn, None
+        try:
+            if turn:
+                turn.__exit__(None, None, None)
+        finally:
+            if self.held:
+                self.held = False
+                self.seat.free()
+
+    def pause(self, m):
+        """The answer waits for the person: it stays where it is, and the line and the model are free for other work."""
+        if self.held:
+            self.turned = self.turn is not None
+            m["paused"] = True
+            _save(m)
+            self._give()
+
+    def resume(self, m):
+        """The tool is done: go on when the seat is free. Stopped or deleted meanwhile: the caller's _check ends the answer."""
+        if self.held:
+            return
+        self.held = self.seat.take_back(lambda: halted(m))
+        m.pop("paused", None)
+        if self.held:
+            if self.turned:
+                self.keep_turn()
+            _save(m)
+
+    def end(self):
+        self._give()
+
+
 def _idle(line):
     """Nothing to answer in this line. The Assistant's line does the chat memory's idle work when no message is queued or
     being answered in either line."""
-    if line == "pa" and not any(x["status"] in ("queued", "working") for x in _all()):
+    if line == "pa" and not _wanted():
         try:   # idle: the chat memory is compressed here when it has grown past its size
             import chatmemory
-            chatmemory.run(lambda: any(x["status"] == "queued" for x in _all()))
+            chatmemory.run(lambda: bool(SEATS["pa"].back) or _wanted(True))
             chatfiles.sweep(lambda: {f.get("id") for x in _all() for f in x.get("files") or []})
         except Exception as e:
             agent.log(f"chat memory: {type(e).__name__}: {str(e)[:120]}")
-    time.sleep(10 if line == "pa" else 5)
 
 
 def _line(line):
-    """One line of answers: "pa" the Assistant's (and the Reviewer's /fix), "hp" the Helper's. Never ends."""
+    """One line of answers: "pa" the Assistant's (and the Reviewer's /fix), "hp" the Helper's. Never ends. Each answer has a
+    thread of its own, so that it can pause while the line goes on with the next message."""
+    seat = SEATS[line]
     while True:
+        seat.take()
+        m, nap = None, 0
         try:
             m = _next(line)
+            if not m:
+                _idle(line)
+                nap = 10 if line == "pa" else 5
         except Exception as e:
             agent.log(f"chat: the {line} line could not pick a message ({type(e).__name__}: {str(e)[:120]})")
-            time.sleep(30)
-            continue
-        if not m:
-            _idle(line)
-            continue
-        _answer(m, m["line"])
+            nap = 30
+        if m:
+            threading.Thread(target=_answer_in_line, args=(m, line), daemon=True, name=f"chat-answer-{m['id']}").start()
+        else:
+            seat.free()
+            time.sleep(nap)
 
 
-def _answer(m, who):
+def _answer_in_line(m, line):
+    place = _Place(line)
+    try:
+        _answer(m, m["line"], place)
+    except Exception as e:   # not the answer itself (_answer handles that): its message could not be saved, for one
+        agent.log(f"chat: {m['id']} could not be finished ({type(e).__name__}: {str(e)[:120]}); queued again")
+        time.sleep(30)
+        try:
+            m["status"] = "queued"
+            m.pop("paused", None)
+            _save(m)
+        except Exception as e2:
+            agent.log(f"chat: {m['id']} could not be queued again ({type(e2).__name__}: {str(e2)[:120]}); it is when this service restarts")
+    finally:
+        place.end()
+        import sandbox
+        sandbox.ended(m["id"])
+
+
+def _answer(m, who, place):
     name = NAME.get(who, "the Reviewer")
     try:
-        handle(m, who)
+        handle(m, who, place)
         if gone(m):   # deleted while it was being answered: nothing is saved or filed
             agent.log(f"chat: {m['id']} was deleted while it was being answered; the answer was dropped")
             return

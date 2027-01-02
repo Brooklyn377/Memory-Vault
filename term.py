@@ -8,7 +8,9 @@ sandbox's cards do:
 - req/<message>.json: the command the Assistant is waiting on. The CLI gets it through its stream, checks it against the
   allow list on the device, asks you if it must, runs it and posts the result. "started" says which CLI started it.
 - res/<message>-<n>.json: that result, read and removed by the worker.
-There is no timer anywhere: the Assistant waits for the terminal, as a card waits for you. Stop answer ends the wait.
+No timer ends a command: its answer waits for the terminal, as a card waits for you. Stop answer ends the wait. The
+Assistant itself is free for other chats meanwhile (ui_chat._Place): at once when the CLI asks you something or is closed,
+and after FREE_AFTER seconds when the command is still running.
 
 The allow list (allow.json) is kept here so it is the same on every device, and only the CLI changes it. The check itself
 runs in the CLI, on the device that runs the commands."""
@@ -25,6 +27,7 @@ DIR = agent.STATE / "term"
 REQ, RES, ATT = DIR / "req", DIR / "res", DIR / "attached"
 ALLOW = DIR / "allow.json"
 FRESH = 15   # seconds: a CLI whose stream has not written its attached file for this long is gone
+FREE_AFTER = 30   # seconds a command may take before its answer is paused and the Assistant is free for other chats
 LIMIT = 30000   # characters of output per command, until the CLI says its own
 CLI = Path(__file__).resolve().parent / "cli" / "vault.py"   # this server's copy of the CLI: the one a CLI updates to
 
@@ -113,9 +116,10 @@ def fill(cid):
 def shell(command, chat):
     """The shell tool: hand one line to the CLI of this terminal chat and wait for what it sends back, for as long as it
     takes. chat is assistant_tools.CHAT: id (the message), chat, cancel() (Stop answer), wait(bool) (the chat page says the
-    answer waits for the terminal)."""
+    answer waits for the terminal), pause() (the Assistant is free for other chats until this returns)."""
     cid, mid = str(chat.get("chat") or ""), _safe(chat.get("id"))
     cancel, wait = chat.get("cancel"), chat.get("wait") or (lambda on: None)
+    pause = chat.get("pause") or (lambda: None)
     if not device(cid):
         raise Refused(NOT_TERMINAL)
     command = str(command or "").strip()
@@ -123,7 +127,7 @@ def shell(command, chat):
         raise Refused("Give the command to run. Nothing ran.")
     if "\n" in command or "\r" in command:
         raise Refused(ONE_LINE)
-    n = time.time_ns()
+    n, began = time.time_ns(), time.monotonic()
     q, a = REQ / f"{mid}.json", RES / f"{mid}-{n}.json"
     _write(q, {"n": n, "chat": cid, "command": command, "at": time.time(), "started": ""})
     agent.log(f"terminal: the Assistant asked to run on {device(cid)}: {' '.join(command.split())[:160]}")
@@ -139,6 +143,8 @@ def shell(command, chat):
             if gone != waiting:
                 waiting = gone
                 wait(gone)
+            if gone or time.monotonic() - began >= FREE_AFTER or (_read(q) or {}).get("asking"):
+                pause()
             time.sleep(0.5)
     finally:
         if waiting:
@@ -185,6 +191,13 @@ def started(mid, n, session):
     """The CLI started this command (after your card, if it needed one)."""
     d = _request(mid, n)
     d["started"] = str(session)
+    _write(REQ / f"{_safe(mid)}.json", d)
+
+
+def asking(mid, n):
+    """The CLI asks you something about this command (a card, a password, a question): the Assistant does not wait for it."""
+    d = _request(mid, n)
+    d["asking"] = True
     _write(REQ / f"{_safe(mid)}.json", d)
 
 

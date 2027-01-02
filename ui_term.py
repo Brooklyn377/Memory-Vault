@@ -200,6 +200,17 @@ def register(app, authed):
             raise HTTPException(status_code=409, detail=str(e))
         return {"ok": True}
 
+    @router.post("/api/term/asking")
+    async def asking(request: Request):
+        """The CLI asks the person something about this command: the Assistant is free for other chats meanwhile."""
+        need(request)
+        d = await body(request)
+        try:
+            term.asking(str(d.get("mid", "")), d.get("n"))
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return {"ok": True}
+
     @router.post("/api/term/result")
     async def result(request: Request):
         need(request)
@@ -256,7 +267,8 @@ def register(app, authed):
                     changed = await asyncio.to_thread(msgs.changed)
                     for m in changed:
                         yield _event("message", message=m)
-                    answering = any(v[1] and v[1].get("status") == "working" for v in msgs.files.values())
+                    answering = any(v[1] and v[1].get("status") == "working" and not v[1].get("paused")   # paused: the
+                                    for v in msgs.files.values())   # thinking in the log is another chat's
                     texts = await asyncio.to_thread(think.read)
                     if answering:
                         for t in texts:

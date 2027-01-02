@@ -1010,6 +1010,16 @@ class App:
     async def start_shell(self):
         self.shell = await asyncio.to_thread(Shell)
 
+    def tell_asking(self, ev):
+        """Tell the server you are being asked about this command, so the Assistant is free for other chats until you
+        answer. Nothing waits for it: if it does not arrive, the server frees the Assistant by itself after a while."""
+        def go():
+            try:
+                self.api.call("POST", "/api/term/asking", {"mid": ev["mid"], "n": ev["n"]})
+            except Exception:
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
     async def card(self, command, problems):
         """-> once, session, always or deny."""
         say(f"The Assistant wants to run on {self.cfg['device']}, in {self.shell.where}:", "bold yellow")
@@ -1037,6 +1047,7 @@ class App:
             command = ev["command"]
             problems = check(command, allow + self.session_allow)
             if problems:
+                self.tell_asking(ev)
                 what = await self.card(command, problems)
                 if stop.is_set():
                     return
@@ -1059,6 +1070,7 @@ class App:
             loop = asyncio.get_running_loop()
 
             def ask(kind, text):
+                self.tell_asking(ev)
                 return asyncio.run_coroutine_threadsafe(self.ask(
                     "Type it (the Assistant does not see it): " if kind == "password" else "Your answer: ",
                     password=kind == "password"), loop).result()
